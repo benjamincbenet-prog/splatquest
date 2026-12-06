@@ -213,7 +213,23 @@ tools/build_frame.sh
 ```
 
 This builds in Valve's sniper arm64 SDK image under qemu-user and bundles the OpenXR loader in
-`lib/`. To deploy:
+`lib/`. To install it on a Frame in developer mode in one step:
+
+```bash
+tools/install_frame.py --host frame
+```
+
+The script:
+
+- **Pairs once:** it registers an SSH key with the Frame's devkit service, so open
+  Settings > Developer > **Pair new host** the first time.
+- **Copies the app** to `~/devkit-game/SplatQuest`.
+- **Adds a "SplatQuest" VR shortcut** to the Steam library, under Non-Steam.
+
+The binary runs directly on SteamOS, so no runtime container is needed. Tested on a Frame:
+SteamVR OpenXR, Turnip Adreno 750, Frame controller profile, foveation, 72 Hz.
+
+Or deploy by hand:
 
 1. Turn on Developer Mode on the Frame and pair it in the **SteamOS Devkit Client**.
 2. Use **Title Upload** with these fields:

@@ -283,5 +283,6 @@ class App {
   uint32_t budgetCap_ = 50'000'000;
   float qualityTimer_ = 0;
   float displayHz_ = 72;
+  float refreshHz_ = 0;  // from XR_FB_display_refresh_rate; 0 = unknown
   double now() const;
 };

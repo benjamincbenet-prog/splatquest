@@ -643,6 +643,7 @@ bool App::pollEvents() {
         XrResult rr = request(session_, float(settings_.refresh));
         float cur = 0;
         get(session_, &cur);
+        if (cur > 0) refreshHz_ = cur;
         LOGI("Focused: requested %d Hz (%d), now %.0f Hz", settings_.refresh, int(rr), cur);
       } else if (state_ == XR_SESSION_STATE_STOPPING) {
         xrEndSession(session_);
@@ -670,7 +671,11 @@ void App::frame() {
   XR_CHECK(xrWaitFrame(session_, nullptr, &fs));
   XR_CHECK(xrBeginFrame(session_, nullptr));
   XrTime t = fs.predictedDisplayTime;
-  if (fs.predictedDisplayPeriod > 0) displayHz_ = float(1e9 / double(fs.predictedDisplayPeriod));
+  // Target rate for Auto quality: the display's refresh rate when the runtime tells us. The
+  // predicted period alone can't be trusted: under reprojection (SteamVR) it doubles, which
+  // would make a half-rate app look on target.
+  if (refreshHz_ > 0) displayHz_ = refreshHz_;
+  else if (fs.predictedDisplayPeriod > 0) displayHz_ = float(1e9 / double(fs.predictedDisplayPeriod));
   float dt = lastTime_ ? std::clamp(float(double(t - lastTime_) * 1e-9), 0.f, 0.1f) : 0.f;
   // Frames actually shown per second, over half-second windows.
   fpsFrames_++;
@@ -1276,6 +1281,7 @@ void App::cycleRefresh(int dir) {
   PFN_xrRequestDisplayRefreshRateFB request;
   xrGetInstanceProcAddr(instance_, "xrRequestDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction*>(&request));
   request(session_, refreshRates_[i]);
+  refreshHz_ = refreshRates_[i];
 }
 
 void App::activateRow(int row) {
