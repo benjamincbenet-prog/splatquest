@@ -557,3 +557,21 @@ std::string httpGetText(const std::string& url) {
   }
   return out;
 }
+
+bool raycastSplats(const SplatScene& scene, const Mat4& model, Vec3 origin, Vec3 dir, Vec3& hit) {
+  Mat4 inv = model.inverseTRS();
+  Vec3 o = inv.point(origin), d = normalize(inv.dir(dir));
+  float best = 1e30f;
+  for (const GpuSplat& sp : scene.splats) {
+    if ((sp.rgba >> 24) < 100) continue;
+    Vec3 p(sp.x, sp.y, sp.z);
+    float t = dot(p - o, d);
+    if (t <= 0.05f || t >= best) continue;
+    Vec3 q = o + d * t - p;
+    float tol = 0.02f + 0.008f * t;  // scene units; wider further out
+    if (dot(q, q) < tol * tol) best = t;
+  }
+  if (best > 1e29f) return false;
+  hit = model.point(o + d * best);
+  return true;
+}

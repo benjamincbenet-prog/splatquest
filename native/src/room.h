@@ -12,12 +12,12 @@
 // Client for serve.py's room relay (see relay.py for the wire format).
 class RoomClient {
  public:
-  enum Kind { WELCOME = 10, JOIN = 11, LEAVE = 12, PROFILE = 13, POSE = 14, SCENE = 15, ERROR_EV = 99 };
+  enum Kind { WELCOME = 10, JOIN = 11, LEAVE = 12, PROFILE = 13, POSE = 14, SCENE = 15, VOICE = 16, ERROR_EV = 99 };
   struct Event {
     Kind kind;
     uint32_t id = 0;
     std::string text;           // profile / scene key=value text, or the error message
-    std::vector<uint8_t> pose;  // POSE
+    std::vector<uint8_t> pose;  // POSE, VOICE
     // WELCOME: our id in `id`, everyone already there, and the room's current scene.
     std::vector<std::pair<uint32_t, std::string>> peers;
   };
@@ -32,6 +32,7 @@ class RoomClient {
   void sendPose(const std::vector<uint8_t>& pose);  // latest wins
   void sendProfile(const std::string& profile);
   void sendScene(const std::string& scene);
+  void sendVoice(const std::vector<uint8_t>& frame);
   std::vector<Event> poll();
 
  private:

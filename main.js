@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { SparkControls, SparkRenderer, SplatMesh, unpackSplat } from "@sparkjsdev/spark";
 import { Avatar } from "./avatar.js";
 import { Together, newRoomCode } from "./together.js";
+import { RelayTogether, relayAvailable } from "./relay-together.js";
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -367,7 +368,10 @@ if (params.get("url")) openUrlWithSize(params.get("url"));
 const PUBLIC_URL = "https://benjamincbenet-prog.github.io/splatquest/";
 const COLORS = ["#6aa8ff", "#ff8a65", "#7ed99a", "#f6c945", "#c792ea", "#ff6b9a"];
 
-const together = new Together({
+// Served by serve.py: use its room relay, shared with the native Quest / Steam Frame clients.
+// Elsewhere (GitHub Pages, file://): peer-to-peer rooms over WebRTC.
+const useRelay = await relayAvailable();
+const together = new (useRelay ? RelayTogether : Together)({
   world,
   camera,
   Avatar,
@@ -401,6 +405,7 @@ const together = new Together({
 });
 
 function inviteUrl(code) {
+  if (useRelay) return `${location.origin}${location.pathname}?room=${encodeURIComponent(code)}`;
   const local = location.protocol === "file:" || ["localhost", "127.0.0.1"].includes(location.hostname);
   const base = local ? PUBLIC_URL : location.origin + location.pathname;
   return `${base}?room=${encodeURIComponent(code)}`;

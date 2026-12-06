@@ -15,7 +15,7 @@
 
 namespace {
 
-constexpr uint8_t HELLO = 1, POSE = 2, PROFILE = 3, SCENE = 4;
+constexpr uint8_t HELLO = 1, POSE = 2, PROFILE = 3, SCENE = 4, VOICE = 5;
 constexpr int DISCOVERY_PORT = 8089;
 
 struct HostPort {
@@ -261,6 +261,14 @@ void RoomClient::sendPose(const std::vector<uint8_t>& pose) {
 void RoomClient::sendProfile(const std::string& profile) { queue(PROFILE, profile); }
 void RoomClient::sendScene(const std::string& scene) { queue(SCENE, scene); }
 
+void RoomClient::sendVoice(const std::vector<uint8_t>& frame) {
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    if (out_.size() > 50) return;  // the link is backed up: drop audio rather than lag
+  }
+  queue(VOICE, std::string(frame.begin(), frame.end()));
+}
+
 std::vector<RoomClient::Event> RoomClient::poll() {
   std::lock_guard<std::mutex> l(mu_);
   std::vector<Event> out;
@@ -341,7 +349,7 @@ void RoomClient::readLoop() {
           uint32_t l = rd32(p + off);
           if (off + 4 + l <= left) e.text.assign(reinterpret_cast<const char*>(p + off + 4), l);
         }
-      } else if (e.kind == POSE) {
+      } else if (e.kind == POSE || e.kind == VOICE) {
         e.pose.assign(p + 4, p + left);
       } else {
         e.text.assign(reinterpret_cast<const char*>(p + 4), left - 4);

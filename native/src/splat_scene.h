@@ -58,5 +58,8 @@ std::unique_ptr<SplatScene> loadScene(const std::string& name, std::unique_ptr<B
 // Fills scene.stats from the splat centers.
 void computeStats(SplatScene& scene);
 
+// Nearest reasonably opaque splat along a world-space ray (model: scene -> world), as a world point.
+bool raycastSplats(const SplatScene& scene, const Mat4& model, Vec3 origin, Vec3 dir, Vec3& hit);
+
 // Simple HTTP GET of a small body (for the serve.py library index).
 std::string httpGetText(const std::string& url);

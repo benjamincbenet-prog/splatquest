@@ -14,8 +14,9 @@ layout(std140, set = 0, binding = 0) uniform Frame {
 struct Splat { vec3 pos; uint rgba; uint q01; uint q23; uint s01; uint s2; };
 layout(std430, set = 0, binding = 1) readonly buffer Splats { Splat splats[]; };
 layout(std430, set = 0, binding = 2) readonly buffer Order { uint order[]; };
-// center (NDC; x > 50 means culled), the two quad half-axes in NDC (half2 each), color, extent in sigmas
-struct Projected { vec2 c; uint a1; uint a2; uint rgba; float k; };
+// center (NDC; x > 50 means culled), the two quad half-axes in NDC (half2 each), color, depth
+// (reversed Z, so avatars drawn first can hide the splats behind them)
+struct Projected { vec2 c; uint a1; uint a2; uint rgba; float depth; };
 layout(std430, set = 0, binding = 4) writeonly buffer Out { Projected outp[]; };
 layout(push_constant) uniform PC { uint count; uint capacity; } pc;
 
@@ -51,7 +52,7 @@ Projected project(Splat s, uint eye, mat3 Sigma, vec4 color, float k) {
   if (r1 < 0.35) return CULLED;
   vec2 toNdc = 2.0 / F.viewport[eye].xy;
   return Projected(ndc, packHalf2x16(axis * r1 * toNdc), packHalf2x16(vec2(-axis.y, axis.x) * r2 * toNdc),
-                   packUnorm4x8(color), k);
+                   packUnorm4x8(color), clip.z / clip.w);
 }
 
 void main() {

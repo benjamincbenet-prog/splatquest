@@ -15,7 +15,8 @@ set(COMMON_SOURCES
   src/room.cpp
   src/sorter.cpp
   src/splat_scene.cpp
-  src/together.cpp)
+  src/together.cpp
+  src/voice.cpp)
 
 set(OPENXR_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/OpenXR-SDK/include)
 
@@ -28,7 +29,7 @@ if(ANDROID)
   add_library(openxr_loader SHARED IMPORTED)
   set_target_properties(openxr_loader PROPERTIES IMPORTED_LOCATION
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/openxr-android/jni/${ANDROID_ABI}/libopenxr_loader.so)
-  target_link_libraries(splatquest PRIVATE openxr_loader vulkan android log z)
+  target_link_libraries(splatquest PRIVATE openxr_loader vulkan android log z OpenSLES)
   target_link_options(splatquest PRIVATE -u ANativeActivity_onCreate)
 else()
   # Linux (Steam Frame: arm64). The OpenXR loader is built from the SDK and shipped next to the
@@ -42,6 +43,6 @@ else()
   find_package(Threads REQUIRED)
   add_executable(splatquest ${COMMON_SOURCES} src/main_linux.cpp src/render_test.cpp)
   target_include_directories(splatquest PRIVATE src src/gen ${OPENXR_INCLUDE})
-  target_link_libraries(splatquest PRIVATE openxr_loader Vulkan::Vulkan ZLIB::ZLIB Threads::Threads)
+  target_link_libraries(splatquest PRIVATE openxr_loader Vulkan::Vulkan ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS} m)
   set_target_properties(splatquest PROPERTIES BUILD_RPATH "$ORIGIN/lib" INSTALL_RPATH "$ORIGIN/lib")
 endif()

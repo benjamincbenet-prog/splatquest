@@ -100,6 +100,13 @@ int renderTest(const std::string& file, const std::string& out, uint32_t w, uint
     while (!sorter.consume(probe, [](const uint32_t*, uint32_t, uint64_t) {}))
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     LOGI("Sort pass %.1f ms, %u splats kept", sorter.lastPassMs(), sorter.lastCount());
+    {
+      // Floor pick check: look 45 degrees down from the camera.
+      Vec3 hit;
+      Vec3 dir = normalize(rot.rotate(Vec3(0, -1, -1)));
+      if (raycastSplats(*scene, model, head, dir, hit)) LOGI("Floor ray hit at %.2f %.2f %.2f (world)", hit.x, hit.y, hit.z);
+      else LOGI("Floor ray missed");
+    }
 
     // SPLATQUEST_AVATAR=model.glb: draw it 1.6 m in front of the camera, facing it, with the
     // hands raised (checks loading, skinning and IK).
@@ -122,7 +129,8 @@ int renderTest(const std::string& file, const std::string& out, uint32_t w, uint
       Vec3 fwd = rot.rotate({0, 0, -1});
       BodyInput in;
       Quat facing = rot * Quat::axisAngle({0, 1, 0}, 3.14159265f);  // facing back at the camera
-      in.headPos = Vec3(head.x, 1.6f, head.z) + fwd * 1.6f;
+      float dist = getenv("SPLATQUEST_AVATAR_DIST") ? float(atof(getenv("SPLATQUEST_AVATAR_DIST"))) : 1.6f;
+      in.headPos = Vec3(head.x, 1.6f, head.z) + fwd * dist;
       in.headRot = facing * Quat::axisAngle({1, 0, 0}, -0.15f);
       in.floorY = 0;
       in.eyeHeight = 1.55f;

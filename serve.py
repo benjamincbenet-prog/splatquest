@@ -25,7 +25,7 @@ from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR))  # also when run with python3 -I
-from relay import MAX_AVATAR, Relay  # noqa: E402
+from relay import MAX_AVATAR, Relay, ws_accept  # noqa: E402
 
 SPLAT_EXT = {".ply", ".spz", ".splat", ".ksplat", ".sog", ".zip"}
 AVATAR_EXT = {".glb", ".vrm"}
@@ -83,6 +83,16 @@ def make_handler(splat_dir: Path, relay: Relay, avatar_lib: Path):
                 self.end_headers()
                 self.wfile.flush()
                 relay.serve(self.rfile, self.wfile)
+                self.close_connection = True
+                return
+            if path == "/relay-ws" and self.headers.get("Sec-WebSocket-Key"):
+                self.send_response(101, "Switching Protocols")
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", ws_accept(self.headers["Sec-WebSocket-Key"]))
+                self.end_headers()
+                self.wfile.flush()
+                relay.serve_websocket(self.rfile, self.wfile)
                 self.close_connection = True
                 return
             if path == "/rooms.txt":

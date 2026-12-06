@@ -289,6 +289,7 @@ void App::loadSelfAvatar() {
       selfPose_ = std::make_unique<AvatarPose>(avatarCache_[hash].model.get());
       selfPose_->setHideHead(true);
       const AvatarModel& m = *avatarCache_[hash].model;
+      LOGI("My avatar: %s (%s), humanoid %d", m.name.c_str(), hash.c_str(), m.humanoid);
       message_ = "Avatar " + m.name + (m.humanoid ? " (full body)" : " (not a humanoid rig: moves as one piece)") +
                  (uploadError.empty() ? "" : "; couldn't share it: " + uploadError);
       if (roomClient_.active()) roomClient_.sendProfile(profileText());
@@ -358,11 +359,27 @@ void App::joinRoom(const std::string& room) {
 
 void App::leaveRoom() {
   roomClient_.leave();
+  voice_.stop();
   peers_.clear();
   labelsDirty_ = true;
   message_ = "Left the room.";
   refreshRooms();
   buildRows();
+}
+
+// Speakers whenever we're in a room; the microphone when the setting is on (and allowed).
+void App::updateVoice() {
+  if (!roomClient_.active()) {
+    voice_.stop();
+    return;
+  }
+  bool talk = settings_.voice;
+  if (talk && hooks_.ensureMic && !hooks_.ensureMic()) {
+    message_ = "Allow the microphone, then turn voice chat on again.";
+    talk = false;
+  }
+  std::string err;
+  if (!voice_.start(talk, &err)) message_ = err;
 }
 
 void App::announceScene() {
@@ -418,6 +435,7 @@ void App::handleRoomEvent(const RoomClient::Event& e) {
       if (!e.text.empty()) applyRoomScene(e.text);
       else announceScene();
       labelsDirty_ = true;
+      updateVoice();
       break;
     case RoomClient::JOIN:
       setProfile(peers_[e.id], e.text);
@@ -426,6 +444,7 @@ void App::handleRoomEvent(const RoomClient::Event& e) {
     case RoomClient::LEAVE:
       if (peers_.count(e.id)) message_ = peers_[e.id].name + " left";
       peers_.erase(e.id);
+      voice_.dropPeer(e.id);
       labelsDirty_ = true;
       break;
     case RoomClient::PROFILE:
@@ -459,14 +478,18 @@ void App::handleRoomEvent(const RoomClient::Event& e) {
     case RoomClient::SCENE:
       applyRoomScene(e.text);
       break;
+    case RoomClient::VOICE:
+      voice_.receive(e.id, e.pose.data(), e.pose.size());
+      break;
     case RoomClient::ERROR_EV:
       message_ = e.text;
+      voice_.stop();
       peers_.clear();
       labelsDirty_ = true;
       buildRows();
       break;
   }
-  if (e.kind != RoomClient::POSE) {
+  if (e.kind != RoomClient::POSE && e.kind != RoomClient::VOICE) {
     buildRows();
     panelTimer_ = 0;
   }
@@ -527,6 +550,9 @@ void App::updateTogether(float dt) {
     if (sent++ % 200 == 0) LOGI("Room: sent %d poses, %zu peers", sent, peers_.size());
   }
 
+  if (roomClient_.active() && voice_.talking())
+    for (const auto& f : voice_.takeOutgoing()) roomClient_.sendVoice(f);
+
   // Smooth remote poses (they arrive at 20 Hz) and pose their avatars.
   float k = 1 - std::exp(-14 * dt);
   for (auto& [id, p] : peers_) {
@@ -550,6 +576,13 @@ void App::updateTogether(float dt) {
     }
     if (it == avatarCache_.end()) p.pose.reset(), p.poseFor.clear();
     if (p.pose) p.pose->update(bodyFromPose(s), dt);
+    // Their voice comes from their head: quieter with distance, panned by direction.
+    if (voice_.running() && headValid_) {
+      Vec3 d = bodyFromPose(s).headPos - headPos_;
+      Vec3 local = headRot_.conj().rotate(d);
+      float dist = length(d);
+      voice_.setSpatial(id, std::clamp(1.5f / std::max(1.5f, dist), 0.12f, 1.f), local.x / std::max(dist, 0.4f));
+    }
   }
 
   // Our own body.
@@ -651,6 +684,11 @@ void App::togetherDrawables(std::vector<Prim>& prims, std::vector<AvatarDraw>& d
       float uv[4] = {0, v0, u1, v1};
       memcpy(l.uv, uv, sizeof uv);
       prims.push_back(l);
+      // Talking: a small green light left of the name tag.
+      if (voice_.level(id) > 0.08f) {
+        Quat face = Quat::axisAngle({0, 1, 0}, std::atan2(d.x, d.z));
+        cube(labelPos + Vec3(0, h / 2, 0) + face.rotate(Vec3(-w / 2 - h * 0.4f, 0, 0)), face, Vec3(h, h, h) * 0.45f, 0x4cff7a);
+      }
     }
   }
 }
@@ -666,6 +704,7 @@ void App::addTogetherRows(const std::function<void(const std::string&, const std
     for (auto& [id, p] : peers_) people += ", " + p.name;
     add("Room " + roomClient_.room(), std::to_string(peers_.size() + 1) + " here", ROW_T_NONE, false);
     add(people, "", ROW_T_NONE, true);
+    add("Voice chat (microphone)", !settings_.voice ? "Off" : voice_.talking() ? "On" : "On (no mic)", ROW_T_VOICE, false);
     add("Leave room", "", ROW_T_LEAVE, false);
   } else {
     for (size_t i = 0; i < rooms_.size(); i++)
@@ -722,6 +761,10 @@ bool App::activateTogetherRow(int a, int dir) {
       break;
     }
     case ROW_T_BODY: settings_.showBody = !settings_.showBody; break;
+    case ROW_T_VOICE:
+      settings_.voice = !settings_.voice;
+      updateVoice();
+      break;
     case ROW_T_HEIGHT:
       if (headValid_ && headPos_.y > 0.8f) {
         settings_.eyeHeight = headPos_.y;

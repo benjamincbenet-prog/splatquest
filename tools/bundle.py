@@ -29,6 +29,7 @@ def main():
         # main.js is inlined into the page, so its relative imports resolve against the page URL.
         "./avatar.js": data_url(ROOT / "avatar.js"),
         "./together.js": data_url(ROOT / "together.js"),
+        "./relay-together.js": data_url(ROOT / "relay-together.js"),
     }
     import_map = "{\n  \"imports\": {\n" + ",\n".join(
         f"    \"{k}\": \"{v}\"" for k, v in imports.items()) + "\n  }\n}"

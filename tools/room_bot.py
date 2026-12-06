@@ -18,8 +18,19 @@ import threading
 import time
 import urllib.parse
 
-HELLO, POSE, PROFILE, SCENE = 1, 2, 3, 4
-NAMES = {10: "WELCOME", 11: "JOIN", 12: "LEAVE", 13: "PROFILE", 14: "POSE", 15: "SCENE"}
+HELLO, POSE, PROFILE, SCENE, VOICE = 1, 2, 3, 4, 5
+NAMES = {10: "WELCOME", 11: "JOIN", 12: "LEAVE", 13: "PROFILE", 14: "POSE", 15: "SCENE", 16: "VOICE"}
+
+
+def mu_encode(s):
+    sign = 0x80 if s < 0 else 0
+    s = min(-s if sign else s, 32635) + 0x84
+    exp = 7
+    mask = 0x4000
+    while not (s & mask) and exp > 0:
+        exp -= 1
+        mask >>= 1
+    return ~(sign | (exp << 4) | ((s >> (exp + 3)) & 0x0F)) & 0xFF
 
 
 def fnv64(data: bytes) -> str:
@@ -47,6 +58,7 @@ def main():
     ap.add_argument("--radius", type=float, default=1.2)
     ap.add_argument("--scene", help="announce this scene file name (as on the server)")
     ap.add_argument("--floor", type=float, default=0.0, help="floor height in scene coordinates")
+    ap.add_argument("--voice", action="store_true", help="talk: send a 440 Hz tone (mu-law, 16 kHz)")
     ap.add_argument("--seconds", type=float, default=0)
     a = ap.parse_args()
     u = urllib.parse.urlsplit(a.server)
@@ -72,6 +84,7 @@ def main():
     def reader():
         f = s.makefile("rb")
         poses = 0
+        voice = 0
         while True:
             h = f.read(5)
             if len(h) < 5:
@@ -79,6 +92,11 @@ def main():
                 return
             n, kind = struct.unpack("<IB", h)
             body = f.read(n - 1)
+            if kind == 16:
+                voice += 1
+                if voice % 50 == 1:
+                    print(f"voice frame #{voice} from {struct.unpack_from('<I', body)[0]}", flush=True)
+                continue
             if kind == 14:
                 poses += 1
                 if poses % 100 == 1:
@@ -106,6 +124,11 @@ def main():
                     z + right[2] * 0.22 * side + fwd[2] * (0.2 + sw), *yaw_quat(facing))
         pose = struct.pack("<I7f7f7ffffI", 1, x, a.floor + 1.6, z, *hq, *hand(-1, 0), *hand(1, math.pi), 1.0, 1.60, a.floor, 3)
         s.sendall(frame(POSE, pose))
+        if a.voice:  # 2.5 frames of 20 ms per 50 ms tick: alternate 2 and 3
+            for _ in range(2 + (int(t * 20) % 2)):
+                n0 = int((time.time() - t0) * 16000)
+                tone = bytes(mu_encode(int(8000 * math.sin(2 * math.pi * 440 * (n0 + i) / 16000))) for i in range(320))
+                s.sendall(frame(VOICE, struct.pack("<H", 0) + tone))
         time.sleep(0.05)
     s.close()
 

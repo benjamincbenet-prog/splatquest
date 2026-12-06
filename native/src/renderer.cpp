@@ -440,18 +440,21 @@ void Renderer::buildPipelines(Target& t) {
   gp.pDynamicState = &ds;
   gp.renderPass = t.pass;
 
-  // Splats: instanced 4-vertex strips, no culling, no depth (they arrive sorted).
+  // Reversed Z (near = 1), cleared to 0. Avatars and controllers are drawn first and write
+  // depth; splats then test against it without writing (they arrive sorted), so splats in
+  // front of an avatar cover it and those behind it are skipped.
+  dss.depthTestEnable = VK_TRUE;
+  dss.depthWriteEnable = VK_FALSE;
+  dss.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
+
+  // Splats: instanced 4-vertex strips, no culling.
   st[0].module = splatVs_;
   st[1].module = splatFs_;
   ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
   rs.cullMode = VK_CULL_MODE_NONE;
   gp.layout = splatLayout_;
   check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &gp, nullptr, &t.splatPipe), "splat pipeline");
-
-  // Depth-tested geometry uses reversed Z (near = 1), cleared to 0.
-  dss.depthTestEnable = VK_TRUE;
   dss.depthWriteEnable = VK_TRUE;
-  dss.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
 
   // Cubes (controllers, default avatars): back faces culled. The projection flips y, which flips winding.
   st[0].module = primVs_;
@@ -744,14 +747,6 @@ void Renderer::drawEye(int eye, uint32_t imageIndex, const EyeView& v, const std
   vkCmdSetViewport(cmd, 0, 1, &vp);
   vkCmdSetScissor(cmd, 0, 1, &v.rect);
 
-  if (drawn_) {
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t.splatPipe);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, splatLayout_, 0, 1, &f.set, 0, nullptr);
-    uint32_t pc[2] = {uint32_t(eye), capacity_};
-    vkCmdPushConstants(cmd, splatLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
-    vkCmdDraw(cmd, 4, drawn_, 0, 0);
-  }
-
   Mat4 vpm = v.proj * v.view;
   if (!f.avatars.empty()) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t.avatarPipe);
@@ -777,20 +772,34 @@ void Renderer::drawEye(int eye, uint32_t imageIndex, const EyeView& v, const std
     }
   }
 
-  for (const Prim& p : prims) {
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.quad ? t.quadPipe : t.cubePipe);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, primLayout_, 0, 1, &f.set, 0, nullptr);
-    PrimPush pp{};
-    Mat4 mvp = vpm * p.model;
-    memcpy(pp.mvp, mvp.m, 64);
-    memcpy(pp.color, p.color, 16);
-    pp.misc[0] = p.quad ? 1.f : 0.f;
-    pp.misc[1] = t.linear ? 1.f : 0.f;
-    pp.misc[2] = float(p.texture);
-    memcpy(pp.uv, p.uv, 16);
-    vkCmdPushConstants(cmd, primLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pp, &pp);
-    vkCmdDraw(cmd, p.quad ? 6 : 36, 1, 0, 0);
+  // Cubes are depth-tested with the avatars; quads (menu, name tags) go on top of everything.
+  auto drawPrims = [&](bool quads) {
+    for (const Prim& p : prims) {
+      if (p.quad != quads) continue;
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.quad ? t.quadPipe : t.cubePipe);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, primLayout_, 0, 1, &f.set, 0, nullptr);
+      PrimPush pp{};
+      Mat4 mvp = vpm * p.model;
+      memcpy(pp.mvp, mvp.m, 64);
+      memcpy(pp.color, p.color, 16);
+      pp.misc[0] = p.quad ? 1.f : 0.f;
+      pp.misc[1] = t.linear ? 1.f : 0.f;
+      pp.misc[2] = float(p.texture);
+      memcpy(pp.uv, p.uv, 16);
+      vkCmdPushConstants(cmd, primLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pp, &pp);
+      vkCmdDraw(cmd, p.quad ? 6 : 36, 1, 0, 0);
+    }
+  };
+  drawPrims(false);
+  if (drawn_) {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t.splatPipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, splatLayout_, 0, 1, &f.set, 0, nullptr);
+    uint32_t pc[2] = {uint32_t(eye), capacity_};
+    vkCmdPushConstants(cmd, splatLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
+    vkCmdDraw(cmd, 4, drawn_, 0, 0);
   }
+
+  drawPrims(true);
   vkCmdEndRenderPass(cmd);
 }
 

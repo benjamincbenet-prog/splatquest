@@ -23,6 +23,7 @@
 #include "panel.h"
 #include "renderer.h"
 #include "room.h"
+#include "voice.h"
 #include "sorter.h"
 #include "splat_scene.h"
 
@@ -39,6 +40,8 @@ struct PlatformHooks {
   std::function<bool(bool block)> poll;
   // Asks for access to shared storage if the platform needs it. Returns true if access is there.
   std::function<bool()> ensureStorage;
+  // Same for the microphone (Android runtime permission). Unset: always allowed.
+  std::function<bool()> ensureMic;
 };
 
 struct Settings {
@@ -58,7 +61,9 @@ struct Settings {
   int color = 0;       // index into the avatar colors
   std::string avatar;  // .glb / .vrm path, empty = simple avatar
   bool showBody = true;
+  bool voice = false;  // microphone on in rooms
   float eyeHeight = 1.6f;  // standing eye height, meters (scales your avatar)
+  std::map<std::string, float> floorAdjust;  // per scene name: floor correction, scene units (up)
   void load(const std::string& path);
   void set(const std::string& key, const std::string& value);
   void save(const std::string& path) const;
@@ -67,7 +72,7 @@ struct Settings {
 // Menu rows of the Together section (together.cpp); other row ids are in app.cpp.
 enum TogetherRow {
   ROW_T_DISCOVER = -20, ROW_T_CREATE = -21, ROW_T_LEAVE = -22, ROW_T_AVATAR = -23, ROW_T_BODY = -24,
-  ROW_T_HEIGHT = -25, ROW_T_COLOR = -26, ROW_T_NONE = -100, ROW_T_ROOM0 = -1000,
+  ROW_T_HEIGHT = -25, ROW_T_COLOR = -26, ROW_T_VOICE = -27, ROW_T_NONE = -100, ROW_T_ROOM0 = -1000,
 };
 
 struct LibraryEntry {
@@ -127,6 +132,9 @@ class App {
   void cycleRefresh(int dir);
   Mat4 sceneModel() const;
   std::string statusLine() const;
+  void pickFloor();
+  void nudgeFloor(float meters);
+  bool raycastScene(Vec3 origin, Vec3 dir, Vec3& hit) const;
 
   // Together: shared rooms and avatars (together.cpp)
   struct PoseMsg {
@@ -176,7 +184,9 @@ class App {
   Mat4 placeFrame() const;
   BodyInput bodyFromPose(const PoseMsg& p) const;
 
+  void updateVoice();
   RoomClient roomClient_;
+  Voice voice_;
   std::map<uint32_t, Peer> peers_;
   std::map<std::string, CachedAvatar> avatarCache_;
   std::set<std::string> avatarFetching_, avatarFailed_;
@@ -251,6 +261,7 @@ class App {
 
   // Menu
   bool menuOpen_ = true;
+  bool floorPick_ = false;  // pointing at the scan's floor to set it
   Vec3 menuPos_;
   Quat menuRot_;
   float menuSize_ = 0.9f;

@@ -9,12 +9,13 @@
 <style>body { font: 14px monospace; background: #111; color: #ddd; padding: 12px; }</style>
 </head>
 <body>
-<p>Test peer: joins ?room=, walks in a circle, and downloads any shared scene (counting bytes only).</p>
+<p>Test peer: joins ?room= (add &amp;relay=1 for serve.py rooms), walks in a circle, and downloads any shared scene (counting bytes only).</p>
 <pre id="log"></pre>
 <script type="module">
 import * as THREE from "three";
 import { Avatar } from "../avatar.js";
 import { Together } from "../together.js";
+import { RelayTogether } from "../relay-together.js";
 
 const log = (...a) => { document.getElementById("log").textContent += a.join(" ") + "\n"; };
 const room = new URLSearchParams(location.search).get("room");
@@ -29,7 +30,9 @@ let t = 0;
 const stats = { posesIn: 0, lastPose: null, people: [], scene: null, received: 0, done: false, ms: 0 };
 window.peerStats = stats;
 
-const together = new Together({
+// ?relay=1: use serve.py's relay (the native clients' rooms) instead of WebRTC.
+const Impl = new URLSearchParams(location.search).get("relay") ? RelayTogether : Together;
+const together = new Impl({
   world, camera, Avatar,
   getPose: () => {
     head.position.set(Math.cos(t) * 1.5, 1.6, Math.sin(t) * 1.5);

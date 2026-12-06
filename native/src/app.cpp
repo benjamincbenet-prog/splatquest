@@ -25,7 +25,7 @@ constexpr float SNAP_TURN = 3.14159265f / 6;
 
 enum SettingRow {
   ROW_MOVE = -1, ROW_GAIN = -2, ROW_BUDGET = -3, ROW_RES = -4, ROW_FLIP = -5, ROW_SIZE = -6,
-  ROW_RESET = -7, ROW_RESCAN = -8, ROW_STORAGE = -9, ROW_QUIT = -10, ROW_FOV = -11, ROW_HZ = -12, ROW_AUTO = -13, ROW_NONE = -100,
+  ROW_RESET = -7, ROW_RESCAN = -8, ROW_STORAGE = -9, ROW_QUIT = -10, ROW_FOV = -11, ROW_HZ = -12, ROW_AUTO = -13, ROW_FLOOR_PICK = -14, ROW_FLOOR = -15, ROW_NONE = -100,
 };
 
 const uint32_t kBudgets[] = {300'000, 500'000, 750'000, 1'000'000, 1'500'000, 2'000'000, 3'000'000};
@@ -142,6 +142,8 @@ void Settings::set(const std::string& k, const std::string& v) {
   else if (k == "color") color = std::clamp(atoi(v.c_str()), 0, 7);
   else if (k == "avatar") avatar = v;
   else if (k == "showBody") showBody = v == "1";
+  else if (k == "voice") voice = v == "1";
+  else if (k.rfind("floor:", 0) == 0) floorAdjust[k.substr(6)] = std::clamp(float(atof(v.c_str())), -5.f, 5.f);
   else if (k == "eyeHeight") eyeHeight = std::clamp(float(atof(v.c_str())), 0.8f, 2.2f);
   else if (k == "foveation") foveation = std::clamp(atoi(v.c_str()), 0, 3);
   else if (k == "autoQuality") autoQuality = v == "1";
@@ -155,7 +157,9 @@ void Settings::save(const std::string& path) const {
     << "\nresolution=" << resolution << "\nflip=" << (flip ? 1 : 0) << "\nsplatScale=" << splatScale
     << "\nserver=" << server << "\nfoveation=" << foveation << "\nrefresh=" << refresh
     << "\nautoQuality=" << (autoQuality ? 1 : 0) << "\nname=" << name << "\ncolor=" << color
-    << "\navatar=" << avatar << "\nshowBody=" << (showBody ? 1 : 0) << "\neyeHeight=" << eyeHeight << "\n";
+    << "\navatar=" << avatar << "\nshowBody=" << (showBody ? 1 : 0) << "\nvoice=" << (voice ? 1 : 0) << "\neyeHeight=" << eyeHeight << "\n";
+  for (auto& [name, adj] : floorAdjust)
+    if (name.find('=') == std::string::npos && name.find('\n') == std::string::npos) f << "floor:" << name << "=" << adj << "\n";
 }
 
 // ------------------------------------------------------------------ lifecycle
@@ -680,8 +684,8 @@ void App::frame() {
   static double lastLog = 0;
   if (scene_ && now() - lastLog > 5) {
     lastLog = now();
-    LOGI("head %d room %d | perf: %.0f fps (display %.0f), %u drawn, sort %.0f ms, budget %u, res %.2f, radius cap %.0f",
-         int(headValid_), int(roomClient_.active()), fps_,
+    LOGI("voice %d/%d | head %d room %d | perf: %.0f fps (display %.0f), %u drawn, sort %.0f ms, budget %u, res %.2f, radius cap %.0f",
+         int(voice_.running()), int(voice_.talking()), int(headValid_), int(roomClient_.active()), fps_,
          displayHz_, renderer_.drawnSplats(), sorter_.lastPassMs(), settings_.autoQuality ? std::min(budgetCap_, settings_.budget) : settings_.budget, settings_.resolution,
          settings_.autoQuality ? radiusCap_ : settings_.maxRadius);
   }
@@ -737,6 +741,18 @@ void App::frame() {
       p.model = p.model * s;
       memcpy(p.color, handColor[i], sizeof p.color);
       prims.push_back(p);
+    }
+    if (floorPick_ && !menuOpen_) {
+      const Hand& h = hands_[pointerHand_];
+      if (h.aimValid) {
+        Prim l;
+        Mat4 s = Mat4::identity();
+        s.at(0, 0) = 0.004f; s.at(1, 1) = 0.004f; s.at(2, 2) = 6.f;
+        l.model = Mat4::trs(h.aimPos, h.aimRot, 1) * Mat4::trs({0, 0, -3.f}, Quat(), 1) * s;
+        float c[4] = {0.5f, 1.f, 0.55f, 1.f};
+        memcpy(l.color, c, sizeof c);
+        prims.push_back(l);
+      }
     }
     if (menuOpen_) {
       Prim q;
@@ -896,10 +912,24 @@ void App::update(float dt, XrTime) {
   }
   bool menuPressed = hands_[0].menuDown || hands_[1].menuDown || hands_[0].secondaryDown || hands_[1].secondaryDown;
   if (menuPressed) {
-    if (menuOpen_) menuOpen_ = false;
-    else openMenu();
+    if (floorPick_) {
+      floorPick_ = false;
+      message_ = "Floor unchanged.";
+      openMenu();
+    } else if (menuOpen_) {
+      menuOpen_ = false;
+    } else {
+      openMenu();
+    }
   }
-  if (menuOpen_) {
+  if (floorPick_ && !menuOpen_) {
+    // Point at the scan's floor and pull a trigger; B / Y / Menu cancels.
+    for (int i = 0; i < 2; i++)
+      if (hands_[i].triggerDown) {
+        pointerHand_ = i;
+        pickFloor();
+      }
+  } else if (menuOpen_) {
     updateMenu(dt);
   } else {
     updateLocomotion(dt);
@@ -925,6 +955,8 @@ void App::placeScene() {
   const SceneStats& s = scene_->stats;
   Vec3 c = (s.lo + s.hi) * 0.5f;
   float floorY = settings_.flip ? s.floorFlipped : s.floorUp;
+  auto adj = settings_.floorAdjust.find(scene_->name);
+  if (adj != settings_.floorAdjust.end()) floorY += adj->second;
   if (settings_.flip) c = Vec3(c.x, -c.y, -c.z);
   float radius = length(s.hi - s.lo) / 2;
   Vec3 head = headValid_ ? headPos_ : Vec3(0, 1.6f, 0);
@@ -942,6 +974,37 @@ void App::placeScene() {
   home_ = place_;
   havePlacement_ = true;
   lastHeadValid_ = false;
+}
+
+// The scan's floor sits `adjust` scene units above where the estimate put it. Moving the scan
+// down by d meters is the same as the floor being d / scale higher in the scan.
+void App::nudgeFloor(float meters) {
+  if (!scene_) return;
+  float& adj = settings_.floorAdjust[scene_->name];
+  adj = std::clamp(adj + meters / place_.scale, -5.f, 5.f);
+  place_.pos.y -= meters;
+  home_.pos.y -= meters;
+  settings_.save(hooks_.settingsPath);
+}
+
+void App::pickFloor() {
+  const Hand& h = hands_[pointerHand_];
+  Vec3 hit;
+  if (!h.aimValid || !raycastScene(h.aimPos, h.aimRot.rotate({0, 0, -1}), hit)) {
+    message_ = "Didn't hit the scan; try again (B cancels).";
+    return;
+  }
+  // Put the picked point on the real floor (y = 0).
+  nudgeFloor(hit.y);
+  floorPick_ = false;
+  char m[96];
+  snprintf(m, sizeof m, "Floor set (moved the scan %+.0f cm).", -hit.y * 100);
+  message_ = m;
+  openMenu();
+}
+
+bool App::raycastScene(Vec3 origin, Vec3 dir, Vec3& hit) const {
+  return scene_ && raycastSplats(*scene_, sceneModel(), origin, dir, hit);
 }
 
 void App::resetView() {
@@ -1159,6 +1222,13 @@ void App::buildRows() {
   if (hasFoveation_) add("Foveated rendering", kFoveationNames[settings_.foveation], ROW_FOV);
   if (refreshRates_.size() > 1) add("Refresh rate", std::to_string(settings_.refresh) + " Hz", ROW_HZ);
   add("Scene is upside down (Y-down)", settings_.flip ? "On" : "Off", ROW_FLIP);
+  if (scene_) {
+    add("Set floor: point at it, pull trigger", "", ROW_FLOOR_PICK);
+    auto adj = settings_.floorAdjust.find(scene_->name);
+    char fl[32];
+    snprintf(fl, sizeof fl, "%+.0f cm (stick left/right)", (adj == settings_.floorAdjust.end() ? 0.f : adj->second) * 100);
+    add("Floor height", fl, ROW_FLOOR);
+  }
   add("Splat size", std::to_string(int(std::lround(settings_.splatScale * 100))) + "%", ROW_SIZE);
   add("Reset view", "", ROW_RESET);
   add("Rescan files", "", ROW_RESCAN);
@@ -1226,6 +1296,12 @@ void App::activateRow(int row) {
     case ROW_FLIP: settings_.flip = !settings_.flip; placeScene(); announceScene(); break;
     case ROW_SIZE: settings_.splatScale = cycle(kSizes, settings_.splatScale, dir); break;
     case ROW_RESET: resetView(); menuOpen_ = false; break;
+    case ROW_FLOOR_PICK:
+      floorPick_ = true;
+      menuOpen_ = false;
+      message_ = "Point at the scan's floor and pull the trigger (B cancels).";
+      break;
+    case ROW_FLOOR: nudgeFloor(0.01f); break;
     case ROW_RESCAN: message_.clear(); refreshLibrary(); refreshAvatarFiles(); refreshRooms(); break;
     case ROW_STORAGE: if (hooks_.ensureStorage && hooks_.ensureStorage()) refreshLibrary(); break;
     case ROW_QUIT: quit_ = true; xrRequestExitSession(session_); break;
@@ -1277,7 +1353,11 @@ void App::updateMenu(float dt) {
     changed = true;
   } else if (navRepeat_ <= 0 && std::fabs(sx) > 0.7f && selected_ < int(rowAction_.size()) && rowAction_[selected_] < 0) {
     int a = rowAction_[selected_];
-    if (a == ROW_T_COLOR || a == ROW_T_AVATAR) {
+    if (a == ROW_FLOOR) {
+      nudgeFloor(sx > 0 ? 0.01f : -0.01f);
+      buildRows();
+      changed = true;
+    } else if (a == ROW_T_COLOR || a == ROW_T_AVATAR) {
       activateTogetherRow(a, sx > 0 ? 1 : -1);
       changed = true;
     } else if (a == ROW_BUDGET || a == ROW_RES || a == ROW_SIZE || a == ROW_GAIN || a == ROW_FOV || a == ROW_HZ) {

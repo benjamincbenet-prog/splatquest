@@ -89,6 +89,14 @@ It also provides:
 - Everyone in a room sees everyone else's avatar and name tag.
 - Opening a scan opens it for everyone. Each person loads it from their own headset or from the
   server, by file name.
+- **Voice chat (microphone)** turns your mic on. Voice runs at 16 kHz in 20 ms frames,
+  mu-law encoded (16 kB/s while you talk), with a silence gate. It uses the platform's voice
+  preset for echo cancellation, and everyone's voice comes from their avatar's head
+  (distance falloff and panning). A green light next to a name tag shows who is talking.
+- **The web app joins the same rooms** when it's opened from the laptop server
+  (`http://localhost:8080` over `adb reverse` on a Quest, or any browser on the LAN). It
+  connects over WebSocket (`/relay-ws`) and shares poses, scenes and voice with the native
+  clients. Opened from GitHub Pages it keeps its own peer-to-peer rooms.
 - Poses go out at 20 Hz in scene coordinates, so people line up in the scan however each of
   them moved or scaled it.
 
@@ -107,11 +115,21 @@ It also provides:
 - **Show my body** draws your own avatar with its head hidden.
 - **Eye height** (stand up and press) scales your avatar to you.
 
+**Occlusion:** avatars and controllers are drawn first and write depth; the splats then
+depth-test against them. Scan geometry in front of someone hides them, and splats behind an
+avatar are skipped.
+
+**Floor level:**
+
+- **Set floor:** point at the scan's floor and pull the trigger. The scan moves so that point
+  sits on your real floor.
+- **Floor height:** fine-tunes it in 1 cm steps with the stick.
+- The correction is saved per scan and applied in walk mode on every load.
+
 **Limits:**
 
-- Avatars are drawn on top of the splats, which don't occlude them.
-- No voice chat yet.
-- These rooms are separate from the web app's peer-to-peer rooms.
+- The web app shows GLB/VRM users as its simple avatar; the native clients show web users the
+  same way.
 
 `tools/room_bot.py` is a test peer: it walks in a circle, can upload an avatar, and can
 announce a scene.
@@ -228,6 +246,7 @@ podman run --rm -v $PWD:/src:Z -v ~/Splats:/splats:ro,Z -w /src splatquest-x64te
 |---|---|---|
 | OpenXR SDK 1.1.65 (headers and loader) | `third_party/OpenXR-SDK` | Apache-2.0 |
 | Khronos OpenXR loader for Android | `third_party/openxr-android` | Apache-2.0 |
+| miniaudio 0.11.22 (voice I/O) | `third_party/miniaudio` | public domain / MIT-0 |
 | cgltf 1.15 (glTF/GLB parsing) | `third_party/cgltf` | MIT |
 | stb_image (PNG/JPEG avatar textures) | `third_party/stb` | public domain / MIT |
 | stb_truetype | `third_party/stb` | public domain / MIT, used only by `tools/bake_font.c` |

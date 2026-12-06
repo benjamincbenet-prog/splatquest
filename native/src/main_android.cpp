@@ -60,6 +60,19 @@ std::string intentExtra(Jni j, const char* key) {
   return out;
 }
 
+// RECORD_AUDIO is a runtime permission: ask if we don't have it (the prompt shows in VR).
+bool ensureMic(Jni j) {
+  JNIEnv* e = j.env;
+  jclass actCls = e->GetObjectClass(j.activity);
+  jstring perm = e->NewStringUTF("android.permission.RECORD_AUDIO");
+  jint granted = e->CallIntMethod(j.activity, e->GetMethodID(actCls, "checkSelfPermission", "(Ljava/lang/String;)I"), perm);
+  if (granted == 0) return true;
+  jobjectArray arr = e->NewObjectArray(1, e->FindClass("java/lang/String"), perm);
+  e->CallVoidMethod(j.activity, e->GetMethodID(actCls, "requestPermissions", "([Ljava/lang/String;I)V"), arr, 1);
+  if (e->ExceptionCheck()) e->ExceptionClear();
+  return false;
+}
+
 bool g_resumed = false;
 
 void onCmd(android_app*, int32_t cmd) {
@@ -95,7 +108,7 @@ void android_main(android_app* app) {
   hooks.openOnStart = intentExtra(jni, "file");
   hooks.joinOnStart = intentExtra(jni, "room");
   hooks.deviceName = "Quest";
-  for (const char* k : {"budget", "resolution", "walk", "flip", "splatScale", "server", "foveation", "refresh", "maxRadius", "autoQuality", "name", "avatar", "eyeHeight", "showBody"}) {
+  for (const char* k : {"budget", "resolution", "walk", "flip", "splatScale", "server", "foveation", "refresh", "maxRadius", "autoQuality", "name", "avatar", "eyeHeight", "showBody", "voice"}) {
     std::string v = intentExtra(jni, k);
     if (!v.empty()) hooks.overrides.push_back(std::string(k) + "=" + v);
   }
@@ -113,6 +126,7 @@ void android_main(android_app* app) {
     requestStorageManager(jni);
     return false;
   };
+  hooks.ensureMic = [jni]() { return ensureMic(jni); };
   if (!isStorageManager(jni)) LOGI("No all-files access yet; only the app's own folder is readable");
 
   try {
