@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SplatQuest test peer</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three.module.js", "trystero": "../vendor/trystero-nostr.mjs" } }
+</script>
+<style>body { font: 14px monospace; background: #111; color: #ddd; padding: 12px; }</style>
+</head>
+<body>
+<p>Test peer: joins ?room=, walks in a circle, and downloads any shared scene (counting bytes only).</p>
+<pre id="log"></pre>
+<script type="module">
+import * as THREE from "three";
+import { Avatar } from "../avatar.js";
+import { Together } from "../together.js";
+
+const log = (...a) => { document.getElementById("log").textContent += a.join(" ") + "\n"; };
+const room = new URLSearchParams(location.search).get("room");
+const name = new URLSearchParams(location.search).get("name") ?? "TestBot";
+const world = new THREE.Group();
+world.updateMatrixWorld();
+const camera = new THREE.PerspectiveCamera();
+const head = new THREE.Object3D();
+const hand = new THREE.Object3D();
+let t = 0;
+
+const stats = { posesIn: 0, lastPose: null, people: [], scene: null, received: 0, done: false, ms: 0 };
+window.peerStats = stats;
+
+const together = new Together({
+  world, camera, Avatar,
+  getPose: () => {
+    head.position.set(Math.cos(t) * 1.5, 1.6, Math.sin(t) * 1.5);
+    head.rotation.set(0, -t, 0);
+    hand.position.copy(head.position).add(new THREE.Vector3(0.25, -0.4, -0.2));
+    head.updateMatrixWorld(); hand.updateMatrixWorld();
+    return { h: head.matrixWorld, l: null, r: hand.matrixWorld };
+  },
+  onStatus: (s) => { if (s.people) stats.people = s.people; if (s.error) log("error", s.error); },
+  onSceneOffer: async (meta) => {
+    stats.scene = meta;
+    log("scene offer", meta.name, meta.size);
+    const t0 = performance.now();
+    const reader = together.requestScene(meta).getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      stats.received += value.byteLength;
+    }
+    stats.done = true;
+    stats.ms = performance.now() - t0;
+    log("scene received", stats.received, "bytes in", (stats.ms / 1000).toFixed(1), "s");
+  },
+});
+const origSetPose = Avatar.prototype.setPose;
+Avatar.prototype.setPose = function (p) { stats.posesIn++; stats.lastPose = p; origSetPose.call(this, p); };
+
+window.peerTogether = together;
+together.setProfile({ name, color: "#ff8a65" });
+together.join(room);
+const share = new URLSearchParams(location.search).get("share");
+if (share) {
+  const size = Number((await fetch(share, { method: "HEAD" })).headers.get("content-length"));
+  together.setLocalScene({ name: share.split("/").pop(), size, splats: null, flip: true },
+    async () => (await fetch(share)).body);
+  log("sharing", share, size);
+}
+log("joined", room, "as", name);
+let last = performance.now();
+setInterval(() => {
+  const now = performance.now();
+  const dt = (now - last) / 1000;
+  last = now;
+  t += dt * 0.5;
+  together.update(dt);
+}, 25);
+</script>
+</body>
+</html>

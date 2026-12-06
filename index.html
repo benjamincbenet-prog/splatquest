@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SplatQuest</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#0e1014">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three.module.js",
+    "three/addons/": "./vendor/addons/",
+    "@sparkjsdev/spark": "./vendor/spark.module.js",
+    "trystero": "./vendor/trystero-nostr.mjs"
+  }
+}
+</script>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<main id="panel">
+  <header>
+    <h1>SplatQuest</h1>
+    <p class="sub">Gaussian splat viewer for Quest 3. Any size .ply, streamed with on-device LoD.</p>
+  </header>
+
+  <section>
+    <label class="file-btn">
+      <input id="file" type="file" accept=".ply,.spz,.splat,.ksplat,.sog,.zip,application/octet-stream">
+      <span>Open splat file…</span>
+    </label>
+    <div id="library" hidden>
+      <h2>On the server</h2>
+      <ul id="library-list"></ul>
+    </div>
+  </section>
+
+  <section id="status-box" hidden>
+    <div id="status">Idle</div>
+    <div class="bar"><div id="bar-fill"></div></div>
+    <div id="stats"></div>
+  </section>
+
+  <section id="together">
+    <h2>Together</h2>
+    <label class="row">Your name <input id="my-name" maxlength="24" placeholder="Guest" autocomplete="nickname"></label>
+    <div class="row">Avatar color <div id="my-color" class="swatches"></div></div>
+    <button id="invite" class="secondary">Invite someone…</button>
+    <div id="room-box" hidden>
+      <p class="room-line">Room <b id="room-code"></b> · <span id="room-people"></span></p>
+      <input id="invite-link" readonly>
+      <div class="btn-row">
+        <button id="copy-link" class="secondary">Copy link</button>
+        <button id="share-link" class="secondary">Share…</button>
+      </div>
+      <div class="btn-row">
+        <button id="voice" class="secondary">Turn on voice</button>
+        <button id="leave" class="secondary">Leave</button>
+      </div>
+      <p class="help">Whoever opens a scene shares it: guests receive it straight from you, peer to peer.
+        If they already have the same file they can open it themselves instead.</p>
+    </div>
+  </section>
+
+  <section class="settings">
+    <h2>Settings</h2>
+    <label>Detail budget
+      <select id="lod-scale">
+        <option value="0.5">Low (fast)</option>
+        <option value="1" selected>Normal</option>
+        <option value="1.5">High</option>
+        <option value="2.5">Ultra (may drop frames)</option>
+      </select>
+    </label>
+    <label>View-dependent color (SH)
+      <select id="max-sh">
+        <option value="0">Off (fastest)</option>
+        <option value="1" selected>Degree 1</option>
+        <option value="3">Full (degree 3)</option>
+      </select>
+    </label>
+    <label>Movement
+      <select id="move-mode">
+        <option value="fly" selected>Fly (sticks)</option>
+        <option value="walk">Walk (room-scale)</option>
+      </select>
+    </label>
+    <label>Walk gain
+      <select id="walk-gain">
+        <option value="1" selected>1× (true scale)</option>
+        <option value="2">2×</option>
+        <option value="3">3×</option>
+        <option value="5">5×</option>
+      </select>
+    </label>
+    <label class="check"><input id="flip" type="checkbox" checked> Scene is upside down (COLMAP / Y-down)</label>
+  </section>
+
+  <section>
+    <div id="xr-slot"></div>
+    <p class="help">Fly: left stick moves, right stick turns (left/right) and flies (up/down).
+      Hold one grip to drag the scene, both grips to scale and rotate it.
+      Hold a trigger to move faster.</p>
+    <p class="help">Walk: the scene is life-size with its floor on your floor; walk around it.
+      Right stick snap-turns, left stick slides, grips drag/rotate it level.
+      Walk gain makes each step cover more of the scene.</p>
+    <p class="help">Click a thumbstick to switch modes. A or X resets the view, B or Y exits VR.</p>
+  </section>
+</main>
+
+<script type="module" src="main.js"></script>
+</body>
+</html>

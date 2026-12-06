@@ -1,0 +1,8 @@
+{
+  "name": "SplatQuest",
+  "short_name": "SplatQuest",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0e1014",
+  "theme_color": "#0e1014"
+}
