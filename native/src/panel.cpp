@@ -15,15 +15,15 @@ constexpr uint32_t MUTED = 0xb2a19a;
 constexpr uint32_t HEAD = 0xffa86a;
 }  // namespace
 
-void Panel::fill(int x0, int y0, int x1, int y1, uint32_t rgba) {
-  x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(W, x1); y1 = std::min(H, y1);
+void Canvas::fill(int x0, int y0, int x1, int y1, uint32_t rgba) {
+  x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(w_, x1); y1 = std::min(h_, y1);
   for (int y = y0; y < y1; y++) {
-    uint32_t* row = reinterpret_cast<uint32_t*>(px_.data()) + size_t(y) * W;
+    uint32_t* row = reinterpret_cast<uint32_t*>(px_.data()) + size_t(y) * w_;
     std::fill(row + x0, row + x1, rgba);
   }
 }
 
-int Panel::text(const std::string& s, int x, int baseline, float scale, uint32_t rgb, bool draw, int maxW) {
+int Canvas::text(const std::string& s, int x, int baseline, float scale, uint32_t rgb, bool draw, int maxW) {
   float cx = float(x);
   const float r = float(rgb & 0xff), g = float((rgb >> 8) & 0xff), b = float((rgb >> 16) & 0xff);
   for (unsigned char ch : s) {
@@ -36,15 +36,15 @@ int Panel::text(const std::string& s, int x, int baseline, float scale, uint32_t
       int dw = int(std::ceil(float(gw) * scale)), dh = int(std::ceil(float(gh) * scale));
       for (int yy = 0; yy < dh; yy++) {
         int py = oy + yy;
-        if (py < 0 || py >= H) continue;
+        if (py < 0 || py >= h_) continue;
         int sy = gl.y0 + std::min(gh - 1, int(float(yy) / scale));
         for (int xx = 0; xx < dw; xx++) {
           int pxx = ox + xx;
-          if (pxx < 0 || pxx >= W) continue;
+          if (pxx < 0 || pxx >= w_) continue;
           int sx = gl.x0 + std::min(gw - 1, int(float(xx) / scale));
           float a = kFontAtlas[sy * kFontAtlasW + sx] / 255.f;
           if (a <= 0) continue;
-          uint8_t* d = &px_[(size_t(py) * W + pxx) * 4];
+          uint8_t* d = &px_[(size_t(py) * w_ + pxx) * 4];
           d[0] = uint8_t(d[0] + (r - d[0]) * a);
           d[1] = uint8_t(d[1] + (g - d[1]) * a);
           d[2] = uint8_t(d[2] + (b - d[2]) * a);

@@ -93,7 +93,9 @@ void android_main(android_app* app) {
                      app->activity->externalDataPath ? app->activity->externalDataPath : ""};
   hooks.settingsPath = std::string(app->activity->internalDataPath) + "/settings.ini";
   hooks.openOnStart = intentExtra(jni, "file");
-  for (const char* k : {"budget", "resolution", "walk", "flip", "splatScale", "server", "foveation", "refresh", "maxRadius", "autoQuality"}) {
+  hooks.joinOnStart = intentExtra(jni, "room");
+  hooks.deviceName = "Quest";
+  for (const char* k : {"budget", "resolution", "walk", "flip", "splatScale", "server", "foveation", "refresh", "maxRadius", "autoQuality", "name", "avatar", "eyeHeight", "showBody"}) {
     std::string v = intentExtra(jni, k);
     if (!v.empty()) hooks.overrides.push_back(std::string(k) + "=" + v);
   }

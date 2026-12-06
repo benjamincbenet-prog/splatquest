@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "avatar_model.h"
 #include "log.h"
 #include "renderer.h"
 #include "sorter.h"
@@ -100,7 +101,43 @@ int renderTest(const std::string& file, const std::string& out, uint32_t w, uint
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     LOGI("Sort pass %.1f ms, %u splats kept", sorter.lastPassMs(), sorter.lastCount());
 
+    // SPLATQUEST_AVATAR=model.glb: draw it 1.6 m in front of the camera, facing it, with the
+    // hands raised (checks loading, skinning and IK).
+    std::unique_ptr<AvatarModel> avatar;
+    std::unique_ptr<AvatarPose> pose;
+    int handle = 0;
+    if (const char* ap = getenv("SPLATQUEST_AVATAR")) {
+      FILE* af = fopen(ap, "rb");
+      if (!af) throw std::runtime_error(std::string("Can't open ") + ap);
+      std::vector<uint8_t> bytes;
+      uint8_t buf[65536];
+      for (size_t n; (n = fread(buf, 1, sizeof buf, af)) > 0;) bytes.insert(bytes.end(), buf, buf + n);
+      fclose(af);
+      avatar = AvatarModel::load(bytes, ap);
+      LOGI("Avatar %s: %zu vertices, %zu prims, %zu joints, %zu images, humanoid %d, eye %.2f of %.2f", ap,
+           avatar->vertices.size(), avatar->prims.size(), avatar->palette.size(), avatar->images.size(), avatar->humanoid,
+           avatar->eyeY - avatar->floorY, avatar->topY - avatar->floorY);
+      handle = r.addAvatar(*avatar);
+      pose = std::make_unique<AvatarPose>(avatar.get());
+      Vec3 fwd = rot.rotate({0, 0, -1});
+      BodyInput in;
+      Quat facing = rot * Quat::axisAngle({0, 1, 0}, 3.14159265f);  // facing back at the camera
+      in.headPos = Vec3(head.x, 1.6f, head.z) + fwd * 1.6f;
+      in.headRot = facing * Quat::axisAngle({1, 0, 0}, -0.15f);
+      in.floorY = 0;
+      in.eyeHeight = 1.55f;
+      in.leftValid = in.rightValid = true;
+      Vec3 right = facing.rotate({1, 0, 0}), afwd = facing.rotate({0, 0, -1});
+      // Left hand waving up high, right hand held out in front.
+      in.leftPos = in.headPos - right * 0.35f + Vec3(0, 0.15f, 0) + afwd * 0.15f;
+      in.leftRot = facing * Quat::axisAngle({1, 0, 0}, 1.2f);
+      in.rightPos = in.headPos + right * 0.25f + Vec3(0, -0.45f, 0) + afwd * 0.4f;
+      in.rightRot = facing;
+      for (int i = 0; i < 30; i++) pose->update(in, 1.f / 30);
+    }
+
     r.beginFrame(sorter);
+    if (pose) r.setAvatarDraws({AvatarDraw{handle, &pose->joints()}});
     EyeView both[2] = {ev, ev};
     r.project(both, model, 1.f, getenv("SPLATQUEST_MAXR") ? float(atof(getenv("SPLATQUEST_MAXR"))) : 512.f);
     r.drawEye(0, 0, ev, {});

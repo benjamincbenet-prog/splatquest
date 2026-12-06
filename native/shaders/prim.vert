@@ -3,7 +3,8 @@
 layout(push_constant) uniform PC {
   mat4 mvp;
   vec4 color;
-  vec4 misc;  // x: 1 = quad (textured), 0 = cube; y: 1 = convert output to linear
+  vec4 misc;  // x: 1 = quad (textured), 0 = cube; y: 1 = convert output to linear; z: texture
+  vec4 uv;    // quads: u0 v0 u1 v1
 } pc;
 layout(location = 0) out vec2 vUv;
 layout(location = 1) out float vShade;
@@ -14,7 +15,7 @@ const vec2 Q[6] = vec2[](vec2(0, 0), vec2(1, 0), vec2(1, 1), vec2(0, 0), vec2(1,
 void main() {
   if (pc.misc.x > 0.5) {
     vec2 p = Q[gl_VertexIndex];
-    vUv = vec2(p.x, 1.0 - p.y);
+    vUv = mix(pc.uv.xy, pc.uv.zw, vec2(p.x, 1.0 - p.y));
     vShade = 1.0;
     gl_Position = pc.mvp * vec4(p - 0.5, 0.0, 1.0);
     return;

@@ -9,8 +9,9 @@ Live at **https://benjamincbenet-prog.github.io/splatquest/** (GitHub Pages, `ma
 ## Native clients
 
 `native/` has C++ OpenXR + Vulkan versions of the viewer: a standalone Quest 3 APK and a
-Linux arm64 build for Steam Frame. Same file formats, fly/walk modes and in-VR file menu; no
-shared rooms yet. See [native/README.md](native/README.md).
+Linux arm64 build for Steam Frame. Same file formats, fly/walk modes and in-VR file menu. Their
+shared rooms with GLB/VRM avatars (full-body IK) run through `serve.py` on a laptop, which
+also holds the scans and an avatar library. See [native/README.md](native/README.md).
 
 ## Together
 

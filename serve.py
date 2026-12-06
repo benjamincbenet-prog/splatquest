@@ -3,20 +3,32 @@
 
   serve.py [--dir ~/Splats] [--port 8080]
 
+This is also the laptop server for the native clients: put scans in --dir and avatar models
+(.glb / .vrm) in --dir/avatars; headsets on the network find it by UDP broadcast.
+
 The app is at /, files in --dir are listed at /splats/index.json and served
-under /splats/. Quest Browser only allows WebXR on https or localhost, so
-from the headset use `adb reverse tcp:8080 tcp:8080` and open
+under /splats/. Native clients (Quest APK, Steam Frame) also use it for shared
+rooms (/relay, /rooms.txt) and avatar models (/avatars/<hash>); see relay.py.
+
+Quest Browser only allows WebXR on https or localhost, so from the headset use `adb reverse tcp:8080 tcp:8080` and open
 http://localhost:8080.
 """
 import argparse
 import http.server
 import json
 import os
+import socket
+import sys
+import threading
 import urllib.parse
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(APP_DIR))  # also when run with python3 -I
+from relay import MAX_AVATAR, Relay  # noqa: E402
+
 SPLAT_EXT = {".ply", ".spz", ".splat", ".ksplat", ".sog", ".zip"}
+AVATAR_EXT = {".glb", ".vrm"}
 
 
 def ply_count(path: Path):
@@ -31,7 +43,7 @@ def ply_count(path: Path):
     return None
 
 
-def make_handler(splat_dir: Path):
+def make_handler(splat_dir: Path, relay: Relay, avatar_lib: Path):
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw):
             super().__init__(*a, directory=str(APP_DIR), **kw)
@@ -43,8 +55,60 @@ def make_handler(splat_dir: Path):
                 return str(splat_dir / name)
             return super().translate_path(path)
 
+        def send_bytes(self, body: bytes, ctype: str):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_PUT(self):
+            path = urllib.parse.urlsplit(self.path).path
+            dest = relay.avatar_path(path[len("/avatars/"):]) if path.startswith("/avatars/") else None
+            size = int(self.headers.get("Content-Length") or 0)
+            if not dest or not 0 < size <= MAX_AVATAR:
+                self.send_error(400)
+                return
+            data = self.rfile.read(size)
+            tmp = dest.with_suffix(".part")
+            tmp.write_bytes(data)
+            tmp.replace(dest)
+            self.send_bytes(b"ok", "text/plain")
+
         def do_GET(self):
-            if urllib.parse.urlsplit(self.path).path == "/splats/index.json":
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/relay":
+                # Long-lived room connection; framed protocol after the response line.
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.flush()
+                relay.serve(self.rfile, self.wfile)
+                self.close_connection = True
+                return
+            if path == "/rooms.txt":
+                self.send_bytes(relay.rooms_text().encode(), "text/plain; charset=utf-8")
+                return
+            if path == "/avatars/index.txt":
+                # The avatar library: models dropped into <dir>/avatars, offered to every client.
+                lines = [f"{f.name}\t{f.stat().st_size}" for f in sorted(avatar_lib.iterdir(), key=lambda f: f.name.lower())
+                         if f.is_file() and f.suffix.lower() in AVATAR_EXT]
+                self.send_bytes(("\n".join(lines) + "\n").encode(), "text/plain; charset=utf-8")
+                return
+            if path.startswith("/avatars/lib/"):
+                f = avatar_lib / Path(urllib.parse.unquote(path[len("/avatars/lib/"):])).name
+                if not f.is_file() or f.suffix.lower() not in AVATAR_EXT:
+                    self.send_error(404)
+                    return
+                self.send_bytes(f.read_bytes(), "model/gltf-binary")
+                return
+            if path.startswith("/avatars/"):
+                f = relay.avatar_path(path[len("/avatars/"):])
+                if not f or not f.is_file():
+                    self.send_error(404)
+                    return
+                self.send_bytes(f.read_bytes(), "model/gltf-binary")
+                return
+            if path == "/splats/index.json":
                 files = sorted(
                     ({"name": f.name, "size": f.stat().st_size, "splats": ply_count(f)}
                      for f in splat_dir.iterdir()
@@ -68,6 +132,39 @@ def make_handler(splat_dir: Path):
     return Handler
 
 
+def lan_addresses():
+    """Best-effort list of this machine's LAN IPv4 addresses."""
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.0.2.1", 9))  # no packet is sent; picks the default route's address
+        ips.add(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except OSError:
+        pass
+    return sorted(ip for ip in ips if not ip.startswith("127.")) or ["localhost"]
+
+
+def answer_discovery(port: int):
+    """Native clients broadcast "SPLATQUEST?" on UDP 8089 to find this server on the LAN."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("", 8089))
+    except OSError as e:
+        print(f"LAN discovery off: {e}", flush=True)
+        return
+    while True:
+        data, addr = s.recvfrom(64)
+        if data == b"SPLATQUEST?":
+            s.sendto(f"SPLATQUEST {port}".encode(), addr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=os.path.expanduser("~/Splats"))
@@ -76,8 +173,17 @@ def main():
     a = ap.parse_args()
     splat_dir = Path(a.dir).expanduser().resolve()
     splat_dir.mkdir(parents=True, exist_ok=True)
-    srv = http.server.ThreadingHTTPServer((a.bind, a.port), make_handler(splat_dir))
-    print(f"SplatQuest on http://localhost:{a.port}  (splats from {splat_dir})", flush=True)
+    relay = Relay(splat_dir / ".avatars")
+    avatar_lib = splat_dir / "avatars"
+    avatar_lib.mkdir(exist_ok=True)
+    srv = http.server.ThreadingHTTPServer((a.bind, a.port), make_handler(splat_dir, relay, avatar_lib))
+    srv.daemon_threads = True
+    threading.Thread(target=answer_discovery, args=(a.port,), daemon=True).start()
+    print(f"SplatQuest server on port {a.port}", flush=True)
+    for ip in lan_addresses():
+        print(f"  http://{ip}:{a.port}", flush=True)
+    print(f"  scenes:  {splat_dir}  (.ply .spz .splat)\n  avatars: {avatar_lib}  (.glb .vrm)\n"
+          "  Headsets on this network find it automatically (Together > Find server).", flush=True)
     srv.serve_forever()
 
 

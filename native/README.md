@@ -62,6 +62,64 @@ tools/quest_perf.sh /sdcard/Download/scan.ply resolution=0.85 foveation=2
 This launches the app with those settings overrides (passed as intent extras) and prints the
 app's and the compositor's frame rates.
 
+## Together: shared rooms and avatars
+
+The laptop runs `serve.py`, which is the room server for the native clients:
+
+```bash
+python3 -I serve.py --dir ~/Splats
+```
+
+It holds and serves:
+
+- **Scenes:** `.ply`, `.spz` and `.splat` files in `--dir`.
+- **Avatar library:** `.glb` and `.vrm` files in `--dir/avatars`, offered to every client.
+
+It also provides:
+
+- **Room relay:** at `/relay`; see `relay.py` for the wire format.
+- **Avatar store:** for models uploaded from headsets, at `/avatars/<hash>`.
+- **LAN discovery:** it answers a UDP broadcast on port 8089, so headsets find it on their
+  own. Over USB, `adb reverse tcp:8080 tcp:8080` also works.
+
+**In VR:**
+
+- Open the menu's **Together** section and pick **Create a room**, or join one of the listed
+  rooms.
+- Everyone in a room sees everyone else's avatar and name tag.
+- Opening a scan opens it for everyone. Each person loads it from their own headset or from the
+  server, by file name.
+- Poses go out at 20 Hz in scene coordinates, so people line up in the scan however each of
+  them moved or scaled it.
+
+**Avatars:**
+
+- **Avatar** cycles through Simple, any `.glb`/`.vrm` on the headset (scan folders and their
+  `avatars/` subfolders), and the server library (shown as `[PC] name`).
+- Your model is uploaded to the server by content hash and downloaded by everyone else.
+- **Rigged humanoids** get full-body IK. Bones come from VRM 0.x/1.0 metadata or from
+  Mixamo, Ready Player Me or VRoid bone names. The head and neck follow the headset, the spine
+  bends toward it, the arms reach the controllers with two-bone IK, and the hands take the
+  controller orientation. The feet stay planted and step when you move away, and the hips drop
+  when you crouch.
+- **VRM helper bones** follow too (`VRMC_node_constraint`: roll, aim and rotation).
+- **Other models** move as one rigid piece, scaled to your height.
+- **Show my body** draws your own avatar with its head hidden.
+- **Eye height** (stand up and press) scales your avatar to you.
+
+**Limits:**
+
+- Avatars are drawn on top of the splats, which don't occlude them.
+- No voice chat yet.
+- These rooms are separate from the web app's peer-to-peer rooms.
+
+`tools/room_bot.py` is a test peer: it walks in a circle, can upload an avatar, and can
+announce a scene.
+
+```bash
+python3 -I tools/room_bot.py --room test --avatar Soldier.glb --scene Room.ply --floor -0.82
+```
+
 ## Files
 
 | Device | Folders scanned |
@@ -170,5 +228,7 @@ podman run --rm -v $PWD:/src:Z -v ~/Splats:/splats:ro,Z -w /src splatquest-x64te
 |---|---|---|
 | OpenXR SDK 1.1.65 (headers and loader) | `third_party/OpenXR-SDK` | Apache-2.0 |
 | Khronos OpenXR loader for Android | `third_party/openxr-android` | Apache-2.0 |
+| cgltf 1.15 (glTF/GLB parsing) | `third_party/cgltf` | MIT |
+| stb_image (PNG/JPEG avatar textures) | `third_party/stb` | public domain / MIT |
 | stb_truetype | `third_party/stb` | public domain / MIT, used only by `tools/bake_font.c` |
 | DejaVu Sans glyphs | baked into `src/font_atlas.h` | Bitstream Vera license |

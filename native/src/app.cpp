@@ -138,6 +138,11 @@ void Settings::set(const std::string& k, const std::string& v) {
   else if (k == "flip") flip = v == "1";
   else if (k == "splatScale") splatScale = std::clamp(float(atof(v.c_str())), 0.5f, 2.f);
   else if (k == "server") server = v;
+  else if (k == "name") name = v.substr(0, 40);
+  else if (k == "color") color = std::clamp(atoi(v.c_str()), 0, 7);
+  else if (k == "avatar") avatar = v;
+  else if (k == "showBody") showBody = v == "1";
+  else if (k == "eyeHeight") eyeHeight = std::clamp(float(atof(v.c_str())), 0.8f, 2.2f);
   else if (k == "foveation") foveation = std::clamp(atoi(v.c_str()), 0, 3);
   else if (k == "autoQuality") autoQuality = v == "1";
   else if (k == "maxRadius") maxRadius = std::clamp(float(atof(v.c_str())), 32.f, 2048.f);
@@ -149,7 +154,8 @@ void Settings::save(const std::string& path) const {
   f << "walk=" << (walk ? 1 : 0) << "\nwalkGain=" << walkGain << "\nbudget=" << budget
     << "\nresolution=" << resolution << "\nflip=" << (flip ? 1 : 0) << "\nsplatScale=" << splatScale
     << "\nserver=" << server << "\nfoveation=" << foveation << "\nrefresh=" << refresh
-    << "\nautoQuality=" << (autoQuality ? 1 : 0) << "\n";
+    << "\nautoQuality=" << (autoQuality ? 1 : 0) << "\nname=" << name << "\ncolor=" << color
+    << "\navatar=" << avatar << "\nshowBody=" << (showBody ? 1 : 0) << "\neyeHeight=" << eyeHeight << "\n";
 }
 
 // ------------------------------------------------------------------ lifecycle
@@ -173,6 +179,7 @@ void App::run() {
   initActions();
   initSwapchains();
   refreshLibrary();
+  initTogether();
   if (!hooks_.openOnStart.empty()) {
     LibraryEntry e;
     e.location = hooks_.openOnStart;
@@ -569,6 +576,7 @@ void App::applyFoveation() {
 }
 
 void App::shutdown() {
+  stopWorker();
   if (loader_.joinable()) {
     progress_.cancel = true;
     loader_.join();
@@ -672,7 +680,8 @@ void App::frame() {
   static double lastLog = 0;
   if (scene_ && now() - lastLog > 5) {
     lastLog = now();
-    LOGI("perf: %.0f fps (display %.0f), %u drawn, sort %.0f ms, budget %u, res %.2f, radius cap %.0f", fps_,
+    LOGI("head %d room %d | perf: %.0f fps (display %.0f), %u drawn, sort %.0f ms, budget %u, res %.2f, radius cap %.0f",
+         int(headValid_), int(roomClient_.active()), fps_,
          displayHz_, renderer_.drawnSplats(), sorter_.lastPassMs(), settings_.autoQuality ? std::min(budgetCap_, settings_.budget) : settings_.budget, settings_.resolution,
          settings_.autoQuality ? radiusCap_ : settings_.maxRadius);
   }
@@ -713,10 +722,13 @@ void App::frame() {
     }
 
     std::vector<Prim> prims;
+    std::vector<AvatarDraw> avatarDraws;
+    bool hideControllers = false;
+    togetherDrawables(prims, avatarDraws, hideControllers);
     const float handColor[2][4] = {{0.42f, 0.66f, 1.f, 1.f}, {1.f, 0.54f, 0.4f, 1.f}};
     for (int i = 0; i < 2; i++) {
       const Hand& h = hands_[i];
-      if (!h.gripValid) continue;
+      if (!h.gripValid || hideControllers) continue;
       Prim p;
       p.model = Mat4::trs(h.gripPos, h.gripRot, 1) * Mat4::trs({0, 0, 0.02f}, Quat(), 1);
       // non-uniform scale for the controller block
@@ -771,6 +783,7 @@ void App::frame() {
       ev[eye].rect = {{0, 0}, {rw, rh}};
     }
     renderer_.beginFrame(sorter_);
+    renderer_.setAvatarDraws(avatarDraws);
     renderer_.project(ev, model, settings_.splatScale, settings_.autoQuality ? radiusCap_ : settings_.maxRadius);
     for (int eye = 0; eye < 2; eye++) {
       const XrView& v = views[eye];
@@ -866,6 +879,7 @@ void App::syncInput(XrTime t) {
 
 void App::update(float dt, XrTime) {
   checkLoad();
+  updateTogether(dt);
   // Auto quality: the cost is dominated by splats that cover a lot of the screen, so while
   // frames are being missed, cap their on-screen radius; give it back when there's headroom.
   qualityTimer_ += dt;
@@ -1073,7 +1087,9 @@ void App::checkLoad() {
     placeScene();
     message_.clear();
     menuOpen_ = false;
+    if (!sceneFromRoom_) announceScene();
   }
+  sceneFromRoom_ = false;
   panelTimer_ = 0;
 }
 
@@ -1132,6 +1148,7 @@ void App::buildRows() {
   }
   for (size_t i = 0; i < library_.size(); i++)
     add((library_[i].remote ? "[PC] " : "") + library_[i].name, library_[i].size ? fmtBytes(library_[i].size) : "", int(i));
+  addTogetherRows([&](const std::string& l, const std::string& v, int a, bool h) { add(l, v, a, h); });
   add("Settings", "", ROW_NONE, true);
   add("Movement", settings_.walk ? "Walk (room scale)" : "Fly", ROW_MOVE);
   if (settings_.walk) add("Walk speed", std::to_string(settings_.walkGain) + "x", ROW_GAIN);
@@ -1197,6 +1214,7 @@ void App::activateRow(int row) {
     startLoad(library_[size_t(a)]);
     return;
   }
+  if (activateTogetherRow(a, dir)) return;
   switch (a) {
     case ROW_MOVE: settings_.walk = !settings_.walk; placeScene(); break;
     case ROW_GAIN: settings_.walkGain = cycle(kGains, settings_.walkGain, dir); break;
@@ -1205,10 +1223,10 @@ void App::activateRow(int row) {
     case ROW_FOV: settings_.foveation = cycle(kFoveation, settings_.foveation, dir); applyFoveation(); break;
     case ROW_HZ: cycleRefresh(dir); break;
     case ROW_AUTO: settings_.autoQuality = !settings_.autoQuality; radiusCap_ = settings_.maxRadius; break;
-    case ROW_FLIP: settings_.flip = !settings_.flip; placeScene(); break;
+    case ROW_FLIP: settings_.flip = !settings_.flip; placeScene(); announceScene(); break;
     case ROW_SIZE: settings_.splatScale = cycle(kSizes, settings_.splatScale, dir); break;
     case ROW_RESET: resetView(); menuOpen_ = false; break;
-    case ROW_RESCAN: message_.clear(); refreshLibrary(); break;
+    case ROW_RESCAN: message_.clear(); refreshLibrary(); refreshAvatarFiles(); refreshRooms(); break;
     case ROW_STORAGE: if (hooks_.ensureStorage && hooks_.ensureStorage()) refreshLibrary(); break;
     case ROW_QUIT: quit_ = true; xrRequestExitSession(session_); break;
     default: break;
@@ -1259,7 +1277,10 @@ void App::updateMenu(float dt) {
     changed = true;
   } else if (navRepeat_ <= 0 && std::fabs(sx) > 0.7f && selected_ < int(rowAction_.size()) && rowAction_[selected_] < 0) {
     int a = rowAction_[selected_];
-    if (a == ROW_BUDGET || a == ROW_RES || a == ROW_SIZE || a == ROW_GAIN || a == ROW_FOV || a == ROW_HZ) {
+    if (a == ROW_T_COLOR || a == ROW_T_AVATAR) {
+      activateTogetherRow(a, sx > 0 ? 1 : -1);
+      changed = true;
+    } else if (a == ROW_BUDGET || a == ROW_RES || a == ROW_SIZE || a == ROW_GAIN || a == ROW_FOV || a == ROW_HZ) {
       int dir = sx > 0 ? 1 : -1;
       if (a == ROW_BUDGET) settings_.budget = cycle(kBudgets, settings_.budget, dir);
       if (a == ROW_RES) {

@@ -8,15 +8,21 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
+#include <condition_variable>
+#include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "avatar_model.h"
 #include "panel.h"
 #include "renderer.h"
+#include "room.h"
 #include "sorter.h"
 #include "splat_scene.h"
 
@@ -26,6 +32,8 @@ struct PlatformHooks {
   std::vector<std::string> splatDirs;  // scanned for .ply / .spz / .splat
   std::string settingsPath;
   std::string openOnStart;             // file path or http URL
+  std::string joinOnStart;             // room to join once the server is known
+  std::string deviceName;              // default display name
   std::vector<std::string> overrides;  // "key=value" settings applied after loading the file
   // Pumps platform events; returns false when the app should quit. `block`: nothing to render.
   std::function<bool(bool block)> poll;
@@ -45,9 +53,21 @@ struct Settings {
   float maxRadius = 512;  // on-screen splat radius cap, pixels (the upper bound when autoQuality is on)
   bool autoQuality = true;  // lower the cap while frames are being missed
   std::string server;  // e.g. http://192.168.1.10:8080 (serve.py)
+  // Together
+  std::string name;    // shown to others; defaults to the device name
+  int color = 0;       // index into the avatar colors
+  std::string avatar;  // .glb / .vrm path, empty = simple avatar
+  bool showBody = true;
+  float eyeHeight = 1.6f;  // standing eye height, meters (scales your avatar)
   void load(const std::string& path);
   void set(const std::string& key, const std::string& value);
   void save(const std::string& path) const;
+};
+
+// Menu rows of the Together section (together.cpp); other row ids are in app.cpp.
+enum TogetherRow {
+  ROW_T_DISCOVER = -20, ROW_T_CREATE = -21, ROW_T_LEAVE = -22, ROW_T_AVATAR = -23, ROW_T_BODY = -24,
+  ROW_T_HEIGHT = -25, ROW_T_COLOR = -26, ROW_T_NONE = -100, ROW_T_ROOM0 = -1000,
 };
 
 struct LibraryEntry {
@@ -107,6 +127,74 @@ class App {
   void cycleRefresh(int dir);
   Mat4 sceneModel() const;
   std::string statusLine() const;
+
+  // Together: shared rooms and avatars (together.cpp)
+  struct PoseMsg {
+    Vec3 head, left, right;  // scene space
+    Quat headRot, leftRot, rightRot;
+    float scale = 1, height = 1.6f, floor = 0;
+    uint32_t flags = 0;  // 1 left valid, 2 right valid
+  };
+  struct Peer {
+    std::string profile, name, avatarHash;
+    uint32_t color = 0xffbbbbbb;
+    PoseMsg target, shown;
+    bool hasPose = false;
+    std::unique_ptr<AvatarPose> pose;
+    std::string poseFor;  // avatar hash `pose` was made for
+    int labelRow = -1;
+    float labelW = 0;  // label width in pixels
+  };
+  struct CachedAvatar {
+    std::unique_ptr<AvatarModel> model;
+    int handle = 0;
+  };
+  struct RoomInfo {
+    std::string name, people, scene;
+    int count = 0;
+  };
+  void initTogether();
+  void updateTogether(float dt);
+  void addTogetherRows(const std::function<void(const std::string&, const std::string&, int, bool)>& add);
+  bool activateTogetherRow(int action, int dir);
+  void togetherDrawables(std::vector<Prim>& prims, std::vector<AvatarDraw>& draws, bool& hideControllers);
+  void background(std::function<std::function<void()>()> work);
+  void runMainQueue();
+  void stopWorker();
+  std::string profileText() const;
+  void joinRoom(const std::string& room);
+  void leaveRoom();
+  void handleRoomEvent(const RoomClient::Event& e);
+  void applyRoomScene(const std::string& scene);
+  void announceScene();
+  void refreshRooms();
+  void refreshAvatarFiles();
+  void discover();
+  void loadSelfAvatar();
+  void ensureAvatar(const std::string& hash);
+  void redrawLabels();
+  Mat4 placeFrame() const;
+  BodyInput bodyFromPose(const PoseMsg& p) const;
+
+  RoomClient roomClient_;
+  std::map<uint32_t, Peer> peers_;
+  std::map<std::string, CachedAvatar> avatarCache_;
+  std::set<std::string> avatarFetching_, avatarFailed_;
+  std::vector<std::string> avatarFiles_;
+  std::string selfAvatarHash_;
+  std::unique_ptr<AvatarPose> selfPose_;
+  std::vector<RoomInfo> rooms_;
+  bool sceneFromRoom_ = false;  // the scene being loaded came from the room (don't announce it back)
+  float poseTimer_ = 0, roomsTimer_ = 0;
+  bool discovering_ = false;
+  Canvas labels_{int(Renderer::LABEL_W), int(Renderer::LABEL_H)};
+  bool labelsDirty_ = true;
+  std::thread worker_;
+  std::mutex workMu_;
+  std::condition_variable workCv_;
+  std::deque<std::function<std::function<void()>()>> work_;
+  std::vector<std::function<void()>> mainQueue_;
+  bool workerQuit_ = false;
 
   PlatformHooks hooks_;
   Settings settings_;

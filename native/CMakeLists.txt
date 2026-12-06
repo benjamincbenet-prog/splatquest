@@ -9,10 +9,13 @@ endif()
 
 set(COMMON_SOURCES
   src/app.cpp
+  src/avatar_model.cpp
   src/panel.cpp
   src/renderer.cpp
+  src/room.cpp
   src/sorter.cpp
-  src/splat_scene.cpp)
+  src/splat_scene.cpp
+  src/together.cpp)
 
 set(OPENXR_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/OpenXR-SDK/include)
 

@@ -1,6 +1,6 @@
 // Linux entry point (Steam Frame: arm64, Steam Linux Runtime 3.0 "sniper").
 //
-//   splatquest [file.ply | http://pc:8080/splats/file.ply] [--server http://pc:8080]
+//   splatquest [file.ply | http://pc:8080/splats/file.ply] [--server http://pc:8080] [--room code]
 //   splatquest --render-test file.ply out.ppm [width height]   (no headset; checks the renderer)
 #include <limits.h>
 #include <signal.h>
@@ -33,7 +33,7 @@ std::string exeDir() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string file, server;
+  std::string file, server, room;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a == "--render-test" && i + 2 < argc) {
@@ -41,6 +41,7 @@ int main(int argc, char** argv) {
       return renderTest(argv[i + 1], argv[i + 2], w, h);
     }
     if (a == "--server" && i + 1 < argc) server = argv[++i];
+    else if (a == "--room" && i + 1 < argc) room = argv[++i];
     else if (a[0] != '-') file = a;
   }
 
@@ -53,6 +54,8 @@ int main(int argc, char** argv) {
   hooks.splatDirs = {h + "/Splats", exeDir() + "/splats", h + "/Downloads"};
   hooks.settingsPath = config + "/settings.ini";
   hooks.openOnStart = file;
+  hooks.joinOnStart = room;
+  hooks.deviceName = "Frame";
   hooks.poll = [](bool block) {
     if (block) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     return !g_quit.load();
