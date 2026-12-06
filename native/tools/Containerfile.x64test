@@ -1,0 +1,5 @@
+# Host-side test environment: lavapipe (CPU Vulkan) so the renderer can be checked without a headset.
+FROM docker.io/library/debian:bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake ninja-build python3 libvulkan-dev mesa-vulkan-drivers zlib1g-dev libx11-dev \
+    && rm -rf /var/lib/apt/lists/*

@@ -6,6 +6,12 @@ Spark's wasm decoder, and an on-device LoD tree keeps ~500k splats on screen.
 
 Live at **https://benjamincbenet-prog.github.io/splatquest/** (GitHub Pages, `main` branch root).
 
+## Native clients
+
+`native/` has C++ OpenXR + Vulkan versions of the viewer: a standalone Quest 3 APK and a
+Linux arm64 build for Steam Frame. Same file formats, fly/walk modes and in-VR file menu; no
+shared rooms yet. See [native/README.md](native/README.md).
+
 ## Together
 
 **Invite someone…** creates a room (e.g. `cedar-tide-417`) and an invite link
