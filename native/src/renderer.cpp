@@ -19,6 +19,10 @@ const uint32_t kPrimVert[] = {
 const uint32_t kPrimFrag[] = {
 #include "prim.frag.inc"
 };
+const uint32_t kProjectComp[] = {
+#include "project.comp.inc"
+};
+constexpr VkDeviceSize PROJECTED_BYTES = 24;
 
 void check(VkResult r, const char* what) {
   if (r != VK_SUCCESS) throw std::runtime_error(std::string(what) + " failed: " + std::to_string(int(r)));
@@ -109,18 +113,20 @@ void Renderer::init(VkInstance instance, VkPhysicalDevice phys, VkDevice device,
   pci.queueFamilyIndex = queueFamily;
   check(vkCreateCommandPool(dev_, &pci, nullptr, &pool_), "vkCreateCommandPool");
 
-  VkDescriptorSetLayoutBinding binds[4] = {
-      {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
-      {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
-      {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+  const VkShaderStageFlags vc = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+  VkDescriptorSetLayoutBinding binds[5] = {
+      {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, vc, nullptr},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, vc, nullptr},
+      {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, vc, nullptr},
       {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+      {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, vc, nullptr},
   };
   VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  lci.bindingCount = 4;
+  lci.bindingCount = 5;
   lci.pBindings = binds;
   check(vkCreateDescriptorSetLayout(dev_, &lci, nullptr, &setLayout_), "vkCreateDescriptorSetLayout");
 
-  VkPushConstantRange splatPush{VK_SHADER_STAGE_VERTEX_BIT, 0, 4};
+  VkPushConstantRange splatPush{VK_SHADER_STAGE_VERTEX_BIT, 0, 8};
   VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
   plci.setLayoutCount = 1;
   plci.pSetLayouts = &setLayout_;
@@ -130,9 +136,12 @@ void Renderer::init(VkInstance instance, VkPhysicalDevice phys, VkDevice device,
   VkPushConstantRange primPush{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PrimPush)};
   plci.pPushConstantRanges = &primPush;
   check(vkCreatePipelineLayout(dev_, &plci, nullptr, &primLayout_), "vkCreatePipelineLayout");
+  VkPushConstantRange compPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+  plci.pPushConstantRanges = &compPush;
+  check(vkCreatePipelineLayout(dev_, &plci, nullptr, &compLayout_), "vkCreatePipelineLayout");
 
   VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, FRAMES},
-                                   {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * FRAMES},
+                                   {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * FRAMES},
                                    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, FRAMES}};
   VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   dpci.maxSets = FRAMES;
@@ -144,6 +153,14 @@ void Renderer::init(VkInstance instance, VkPhysicalDevice phys, VkDevice device,
   splatFs_ = shader(kSplatFrag, sizeof kSplatFrag);
   primVs_ = shader(kPrimVert, sizeof kPrimVert);
   primFs_ = shader(kPrimFrag, sizeof kPrimFrag);
+  projectCs_ = shader(kProjectComp, sizeof kProjectComp);
+  VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+  cpi.stage.module = projectCs_;
+  cpi.stage.pName = "main";
+  cpi.layout = compLayout_;
+  check(vkCreateComputePipelines(dev_, VK_NULL_HANDLE, 1, &cpi, nullptr, &projectPipe_), "project pipeline");
 
   // Panel texture
   VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -191,6 +208,7 @@ void Renderer::init(VkInstance instance, VkPhysicalDevice phys, VkDevice device,
     check(vkCreateFence(dev_, &fci, nullptr, &f.fence), "vkCreateFence");
     f.ubo = makeBuffer(sizeof(FrameUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     f.order = makeBuffer(4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    f.projected = makeBuffer(2 * PROJECTED_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dai.descriptorPool = descPool_;
     dai.descriptorSetCount = 1;
@@ -205,8 +223,9 @@ void Renderer::writeDescriptors(Frame& f) {
   VkDescriptorBufferInfo spl{splats_.buf, 0, VK_WHOLE_SIZE};
   VkDescriptorBufferInfo ord{f.order.buf, 0, VK_WHOLE_SIZE};
   VkDescriptorImageInfo img{sampler_, panelView_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-  VkWriteDescriptorSet w[4]{};
-  for (int i = 0; i < 4; i++) {
+  VkDescriptorBufferInfo prj{f.projected.buf, 0, VK_WHOLE_SIZE};
+  VkWriteDescriptorSet w[5]{};
+  for (int i = 0; i < 5; i++) {
     w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     w[i].dstSet = f.set;
     w[i].dstBinding = uint32_t(i);
@@ -220,7 +239,9 @@ void Renderer::writeDescriptors(Frame& f) {
   w[2].pBufferInfo = &ord;
   w[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
   w[3].pImageInfo = &img;
-  vkUpdateDescriptorSets(dev_, 4, w, 0, nullptr);
+  w[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  w[4].pBufferInfo = &prj;
+  vkUpdateDescriptorSets(dev_, 5, w, 0, nullptr);
 }
 
 void Renderer::buildPipelines(Target& t) {
@@ -238,9 +259,22 @@ void Renderer::buildPipelines(Target& t) {
   sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
   sub.colorAttachmentCount = 1;
   sub.pColorAttachments = &ref;
+  // Foveation: the runtime's density map is a second, read-only attachment.
+  VkAttachmentDescription atts[2] = {att, {}};
+  atts[1].format = VK_FORMAT_R8G8_UNORM;
+  atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+  atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  atts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  atts[1].initialLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+  atts[1].finalLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+  VkRenderPassFragmentDensityMapCreateInfoEXT fdm{VK_STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_CREATE_INFO_EXT};
+  fdm.fragmentDensityMapAttachment = {1, VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT};
   VkRenderPassCreateInfo rci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-  rci.attachmentCount = 1;
-  rci.pAttachments = &att;
+  rci.attachmentCount = t.fdm ? 2 : 1;
+  rci.pAttachments = atts;
+  if (t.fdm) rci.pNext = &fdm;
   rci.subpassCount = 1;
   rci.pSubpasses = &sub;
   check(vkCreateRenderPass(dev_, &rci, nullptr, &t.pass), "vkCreateRenderPass");
@@ -309,27 +343,35 @@ void Renderer::buildPipelines(Target& t) {
 }
 
 void Renderer::setTargets(int eye, const std::vector<VkImage>& images, VkFormat viewFormat, uint32_t w, uint32_t h,
-                          bool linearOutput, uint32_t arrayLayer) {
+                          bool linearOutput, const std::vector<VkImage>& fdm) {
+  clearTarget(eye);
   Target& t = targets_[eye];
   t.images = images;
   t.format = viewFormat;
   t.w = w;
   t.h = h;
   t.linear = linearOutput;
+  t.fdm = fdm.size() == images.size();
   buildPipelines(t);
-  for (VkImage img : images) {
+  for (size_t i = 0; i < images.size(); i++) {
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vci.image = img;
+    vci.image = images[i];
     vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vci.format = viewFormat;
-    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, arrayLayer, 1};
-    VkImageView view;
-    check(vkCreateImageView(dev_, &vci, nullptr, &view), "swapchain image view");
-    t.views.push_back(view);
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView views[2];
+    check(vkCreateImageView(dev_, &vci, nullptr, &views[0]), "swapchain image view");
+    t.views.push_back(views[0]);
+    if (t.fdm) {
+      vci.image = fdm[i];
+      vci.format = VK_FORMAT_R8G8_UNORM;
+      check(vkCreateImageView(dev_, &vci, nullptr, &views[1]), "density map view");
+      t.fdmViews.push_back(views[1]);
+    }
     VkFramebufferCreateInfo fci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     fci.renderPass = t.pass;
-    fci.attachmentCount = 1;
-    fci.pAttachments = &view;
+    fci.attachmentCount = t.fdm ? 2 : 1;
+    fci.pAttachments = views;
     fci.width = w;
     fci.height = h;
     fci.layers = 1;
@@ -339,11 +381,26 @@ void Renderer::setTargets(int eye, const std::vector<VkImage>& images, VkFormat 
   }
 }
 
+void Renderer::clearTarget(int eye) {
+  Target& t = targets_[eye];
+  if (!t.pass) return;
+  vkDeviceWaitIdle(dev_);
+  for (auto fb : t.fbs) vkDestroyFramebuffer(dev_, fb, nullptr);
+  for (auto v : t.views) vkDestroyImageView(dev_, v, nullptr);
+  for (auto v : t.fdmViews) vkDestroyImageView(dev_, v, nullptr);
+  vkDestroyPipeline(dev_, t.splatPipe, nullptr);
+  vkDestroyPipeline(dev_, t.cubePipe, nullptr);
+  vkDestroyPipeline(dev_, t.quadPipe, nullptr);
+  vkDestroyRenderPass(dev_, t.pass, nullptr);
+  t = Target{};
+}
+
 void Renderer::setScene(std::shared_ptr<const SplatScene> scene, uint64_t generation) {
   vkDeviceWaitIdle(dev_);
   freeBuffer(splats_);
   for (Frame& f : frames_) {
     freeBuffer(f.order);
+    freeBuffer(f.projected);
     f.count = 0;
     f.sortVersion = 0;
   }
@@ -352,8 +409,10 @@ void Renderer::setScene(std::shared_ptr<const SplatScene> scene, uint64_t genera
   size_t n = scene_ ? scene_->splats.size() : 0;
   splats_ = makeBuffer(std::max<size_t>(1, n) * sizeof(GpuSplat), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
   if (n) memcpy(splats_.map, scene_->splats.data(), n * sizeof(GpuSplat));
+  capacity_ = uint32_t(std::max<size_t>(1, std::min<size_t>(n, MAX_DRAWN)));
   for (Frame& f : frames_) {
     f.order = makeBuffer(std::max<size_t>(1, n) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    f.projected = makeBuffer(2 * capacity_ * PROJECTED_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     writeDescriptors(f);
   }
 }
@@ -377,7 +436,7 @@ void Renderer::beginFrame(Sorter& sorter) {
     sorter.consume(f.sortVersion, [&](const uint32_t* idx, uint32_t n, uint64_t gen) {
       if (gen != sceneGen_ || n * 4ull > f.order.size) return;
       memcpy(f.order.map, idx, n * 4ull);
-      f.count = n;
+      f.count = std::min(n, capacity_);
     });
   }
   drawn_ = scene_ ? f.count : 0;
@@ -402,22 +461,40 @@ void Renderer::beginFrame(Sorter& sorter) {
   }
 }
 
-void Renderer::drawEye(int eye, uint32_t imageIndex, const EyeView& v, const Mat4& sceneModel, float splatScale,
-                       const std::vector<Prim>& prims) {
+void Renderer::project(const EyeView eyes[2], const Mat4& sceneModel, float splatScale, float maxRadiusPx) {
+  Frame& f = frames_[cur_];
+  auto* ubo = static_cast<FrameUbo*>(f.ubo.map);
+  for (int eye = 0; eye < 2; eye++) {
+    const EyeView& v = eyes[eye];
+    Mat4 mv = v.view * sceneModel;
+    memcpy(ubo->modelView[eye], mv.m, 64);
+    memcpy(ubo->proj[eye], v.proj.m, 64);
+    float rw = float(v.rect.extent.width), rh = float(v.rect.extent.height);
+    ubo->viewport[eye][0] = rw;
+    ubo->viewport[eye][1] = rh;
+    ubo->viewport[eye][2] = v.proj.at(0, 0) * rw * 0.5f;
+    ubo->viewport[eye][3] = v.proj.at(1, 1) * rh * 0.5f;
+  }
+  ubo->params[0] = splatScale;
+  ubo->params[1] = targets_[0].linear ? 1.f : 0.f;
+  ubo->params[2] = maxRadiusPx;
+  if (!drawn_) return;
+  vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, projectPipe_);
+  vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compLayout_, 0, 1, &f.set, 0, nullptr);
+  uint32_t pc[2] = {drawn_, capacity_};
+  vkCmdPushConstants(f.cmd, compLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+  vkCmdDispatch(f.cmd, (drawn_ + 63) / 64, 1, 1);
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &mb, 0,
+                       nullptr, 0, nullptr);
+}
+
+void Renderer::drawEye(int eye, uint32_t imageIndex, const EyeView& v, const std::vector<Prim>& prims) {
   Frame& f = frames_[cur_];
   Target& t = targets_[eye];
-  auto* ubo = static_cast<FrameUbo*>(f.ubo.map);
-  Mat4 mv = v.view * sceneModel;
-  memcpy(ubo->modelView[eye], mv.m, 64);
-  memcpy(ubo->proj[eye], v.proj.m, 64);
   float rw = float(v.rect.extent.width), rh = float(v.rect.extent.height);
-  ubo->viewport[eye][0] = rw;
-  ubo->viewport[eye][1] = rh;
-  ubo->viewport[eye][2] = v.proj.at(0, 0) * rw * 0.5f;
-  ubo->viewport[eye][3] = v.proj.at(1, 1) * rh * 0.5f;
-  ubo->params[0] = splatScale;
-  ubo->params[1] = t.linear ? 1.f : 0.f;
-
   VkClearValue clear{};
   clear.color = {{0.f, 0.f, 0.f, 1.f}};
   VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -435,8 +512,8 @@ void Renderer::drawEye(int eye, uint32_t imageIndex, const EyeView& v, const Mat
   if (drawn_) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t.splatPipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, splatLayout_, 0, 1, &f.set, 0, nullptr);
-    uint32_t e = uint32_t(eye);
-    vkCmdPushConstants(cmd, splatLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &e);
+    uint32_t pc[2] = {uint32_t(eye), capacity_};
+    vkCmdPushConstants(cmd, splatLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
     vkCmdDraw(cmd, 4, drawn_, 0, 0);
   }
 
@@ -496,18 +573,12 @@ std::vector<uint8_t> Renderer::readback(uint32_t index, uint32_t w, uint32_t h) 
 void Renderer::destroy() {
   if (!dev_) return;
   vkDeviceWaitIdle(dev_);
-  for (Target& t : targets_) {
-    for (auto fb : t.fbs) vkDestroyFramebuffer(dev_, fb, nullptr);
-    for (auto v : t.views) vkDestroyImageView(dev_, v, nullptr);
-    if (t.splatPipe) vkDestroyPipeline(dev_, t.splatPipe, nullptr);
-    if (t.cubePipe) vkDestroyPipeline(dev_, t.cubePipe, nullptr);
-    if (t.quadPipe) vkDestroyPipeline(dev_, t.quadPipe, nullptr);
-    if (t.pass) vkDestroyRenderPass(dev_, t.pass, nullptr);
-    t = Target{};
-  }
+  clearTarget(0);
+  clearTarget(1);
   for (Frame& f : frames_) {
     freeBuffer(f.ubo);
     freeBuffer(f.order);
+    freeBuffer(f.projected);
     vkDestroyFence(dev_, f.fence, nullptr);
   }
   freeBuffer(splats_);
@@ -516,7 +587,9 @@ void Renderer::destroy() {
   vkDestroyImageView(dev_, panelView_, nullptr);
   vkDestroyImage(dev_, panelImg_, nullptr);
   vkFreeMemory(dev_, panelMem_, nullptr);
-  for (auto m : {splatVs_, splatFs_, primVs_, primFs_}) vkDestroyShaderModule(dev_, m, nullptr);
+  for (auto m : {splatVs_, splatFs_, primVs_, primFs_, projectCs_}) vkDestroyShaderModule(dev_, m, nullptr);
+  vkDestroyPipeline(dev_, projectPipe_, nullptr);
+  vkDestroyPipelineLayout(dev_, compLayout_, nullptr);
   vkDestroyDescriptorPool(dev_, descPool_, nullptr);
   vkDestroyPipelineLayout(dev_, splatLayout_, nullptr);
   vkDestroyPipelineLayout(dev_, primLayout_, nullptr);

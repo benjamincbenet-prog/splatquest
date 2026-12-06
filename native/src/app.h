@@ -26,6 +26,7 @@ struct PlatformHooks {
   std::vector<std::string> splatDirs;  // scanned for .ply / .spz / .splat
   std::string settingsPath;
   std::string openOnStart;             // file path or http URL
+  std::vector<std::string> overrides;  // "key=value" settings applied after loading the file
   // Pumps platform events; returns false when the app should quit. `block`: nothing to render.
   std::function<bool(bool block)> poll;
   // Asks for access to shared storage if the platform needs it. Returns true if access is there.
@@ -36,11 +37,16 @@ struct Settings {
   bool walk = false;
   int walkGain = 1;
   uint32_t budget = 1'000'000;
-  float resolution = 0.85f;
+  float resolution = 1.f;
   bool flip = true;
   float splatScale = 1.f;
+  int foveation = 2;   // 0 off .. 3 high (XR_FB_foveation)
+  int refresh = 72;    // Hz, where the runtime lets us choose
+  float maxRadius = 512;  // on-screen splat radius cap, pixels (the upper bound when autoQuality is on)
+  bool autoQuality = true;  // lower the cap while frames are being missed
   std::string server;  // e.g. http://192.168.1.10:8080 (serve.py)
   void load(const std::string& path);
+  void set(const std::string& key, const std::string& value);
   void save(const std::string& path) const;
 };
 
@@ -80,6 +86,8 @@ class App {
   void initXr();
   void initActions();
   void initSwapchains();
+  void destroySwapchains();
+  void applyFoveation();
   void shutdown();
   bool pollEvents();
   void frame();
@@ -96,6 +104,7 @@ class App {
   void buildRows();
   void redrawPanel();
   void activateRow(int row);
+  void cycleRefresh(int dir);
   Mat4 sceneModel() const;
   std::string statusLine() const;
 
@@ -113,6 +122,10 @@ class App {
   XrAction aPose_, aAim_, aTrigger_, aSqueeze_, aStick_, aStickClick_, aPrimary_, aSecondary_, aMenu_;
   Hand hands_[2];
   bool hasLocalFloor_ = false, hasFormatList_ = false, hasFrameController_ = false;
+  bool hasFoveation_ = false, hasRefresh_ = false, hasPerfSettings_ = false;
+  bool swapchainsDirty_ = false;
+  XrFoveationProfileFB foveationProfile_ = XR_NULL_HANDLE;
+  std::vector<float> refreshRates_;
 
   XrSwapchain swapchains_[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
   uint32_t swW_ = 0, swH_ = 0;
@@ -165,6 +178,11 @@ class App {
 
   // Timing
   XrTime lastTime_ = 0;
-  float fps_ = 0;
+  float fps_ = 0, fpsTime_ = 0;
+  int fpsFrames_ = 0;
+  float radiusCap_ = 512;   // current cap (adaptive)
+  uint32_t budgetCap_ = 50'000'000;
+  float qualityTimer_ = 0;
+  float displayHz_ = 72;
   double now() const;
 };

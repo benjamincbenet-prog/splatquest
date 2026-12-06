@@ -26,6 +26,7 @@ class Renderer {
  public:
   static constexpr int FRAMES = 2;
   static constexpr uint32_t PANEL_W = 1024, PANEL_H = 1024;
+  static constexpr uint32_t MAX_DRAWN = 3'000'000;  // per-frame projected splats (both eyes)
 
   // The instance and device come from OpenXR (XR_KHR_vulkan_enable2) or from the standalone test.
   void init(VkInstance instance, VkPhysicalDevice phys, VkDevice device, uint32_t queueFamily, uint32_t queueIndex);
@@ -33,8 +34,10 @@ class Renderer {
 
   // colorFormat: format of the image views we render through. linearOutput: the target is
   // sRGB-encoded storage but we couldn't get a raw (UNORM) view, so shaders convert to linear.
+  // fdm: optional fragment density maps (one per image, XR_FB_foveation_vulkan) for foveated rendering.
   void setTargets(int eye, const std::vector<VkImage>& images, VkFormat viewFormat, uint32_t w, uint32_t h,
-                  bool linearOutput, uint32_t arrayLayer = 0);
+                  bool linearOutput, const std::vector<VkImage>& fdm = {});
+  void clearTarget(int eye);
 
   // Waits for the GPU and swaps in a new scene (null clears it).
   void setScene(std::shared_ptr<const SplatScene> scene, uint64_t generation);
@@ -43,10 +46,10 @@ class Renderer {
   // RGBA8, PANEL_W x PANEL_H; uploaded with the next frame.
   void setPanelPixels(const std::vector<uint8_t>& rgba);
 
-  // One frame: begin, then draw each eye into image index `imageIndex[eye]`, then submit.
+  // One frame: begin, project the splats for both eyes, draw each eye into its image, submit.
   void beginFrame(Sorter& sorter);
-  void drawEye(int eye, uint32_t imageIndex, const EyeView& v, const Mat4& sceneModel, float splatScale,
-               const std::vector<Prim>& prims);
+  void project(const EyeView eyes[2], const Mat4& sceneModel, float splatScale, float maxRadiusPx = 512.f);
+  void drawEye(int eye, uint32_t imageIndex, const EyeView& v, const std::vector<Prim>& prims);
   void endFrame();
 
   uint32_t drawnSplats() const { return drawn_; }
@@ -67,6 +70,8 @@ class Renderer {
     std::vector<VkImage> images;
     std::vector<VkImageView> views;
     std::vector<VkFramebuffer> fbs;
+    std::vector<VkImageView> fdmViews;
+    bool fdm = false;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkRenderPass pass = VK_NULL_HANDLE;
     VkPipeline splatPipe = VK_NULL_HANDLE, cubePipe = VK_NULL_HANDLE, quadPipe = VK_NULL_HANDLE;
@@ -78,6 +83,7 @@ class Renderer {
     VkFence fence;
     Buffer ubo;
     Buffer order;
+    Buffer projected;  // 2 * capacity records of 24 bytes
     VkDescriptorSet set;
     uint64_t sortVersion = 0;
     uint32_t count = 0;
@@ -97,9 +103,11 @@ class Renderer {
   VkPhysicalDeviceMemoryProperties memProps_{};
   VkCommandPool pool_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
-  VkPipelineLayout splatLayout_ = VK_NULL_HANDLE, primLayout_ = VK_NULL_HANDLE;
+  VkPipelineLayout splatLayout_ = VK_NULL_HANDLE, primLayout_ = VK_NULL_HANDLE, compLayout_ = VK_NULL_HANDLE;
+  VkPipeline projectPipe_ = VK_NULL_HANDLE;
+  uint32_t capacity_ = 1;
   VkDescriptorPool descPool_ = VK_NULL_HANDLE;
-  VkShaderModule splatVs_, splatFs_, primVs_, primFs_;
+  VkShaderModule splatVs_, splatFs_, primVs_, primFs_, projectCs_;
   Target targets_[2];
   Frame frames_[FRAMES];
   int cur_ = 0;

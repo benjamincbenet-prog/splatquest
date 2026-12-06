@@ -25,11 +25,13 @@ constexpr float SNAP_TURN = 3.14159265f / 6;
 
 enum SettingRow {
   ROW_MOVE = -1, ROW_GAIN = -2, ROW_BUDGET = -3, ROW_RES = -4, ROW_FLIP = -5, ROW_SIZE = -6,
-  ROW_RESET = -7, ROW_RESCAN = -8, ROW_STORAGE = -9, ROW_QUIT = -10, ROW_NONE = -100,
+  ROW_RESET = -7, ROW_RESCAN = -8, ROW_STORAGE = -9, ROW_QUIT = -10, ROW_FOV = -11, ROW_HZ = -12, ROW_AUTO = -13, ROW_NONE = -100,
 };
 
 const uint32_t kBudgets[] = {300'000, 500'000, 750'000, 1'000'000, 1'500'000, 2'000'000, 3'000'000};
-const float kResolutions[] = {0.6f, 0.7f, 0.85f, 1.0f};
+const float kResolutions[] = {0.6f, 0.7f, 0.8f, 0.9f, 1.0f, 1.15f, 1.3f};
+const int kFoveation[] = {0, 1, 2, 3};
+const char* kFoveationNames[] = {"Off", "Low", "Medium", "High"};
 const float kSizes[] = {0.8f, 0.9f, 1.0f, 1.1f, 1.25f};
 const int kGains[] = {1, 2, 3, 5};
 
@@ -124,28 +126,40 @@ void Settings::load(const std::string& path) {
   while (std::getline(f, line)) {
     size_t eq = line.find('=');
     if (eq == std::string::npos) continue;
-    std::string k = line.substr(0, eq), v = line.substr(eq + 1);
-    if (k == "walk") walk = v == "1";
-    else if (k == "walkGain") walkGain = std::max(1, atoi(v.c_str()));
-    else if (k == "budget") budget = uint32_t(std::max(100000L, atol(v.c_str())));
-    else if (k == "resolution") resolution = std::clamp(float(atof(v.c_str())), 0.4f, 1.f);
-    else if (k == "flip") flip = v == "1";
-    else if (k == "splatScale") splatScale = std::clamp(float(atof(v.c_str())), 0.5f, 2.f);
-    else if (k == "server") server = v;
+    set(line.substr(0, eq), line.substr(eq + 1));
   }
+}
+
+void Settings::set(const std::string& k, const std::string& v) {
+  if (k == "walk") walk = v == "1";
+  else if (k == "walkGain") walkGain = std::max(1, atoi(v.c_str()));
+  else if (k == "budget") budget = uint32_t(std::max(100000L, atol(v.c_str())));
+  else if (k == "resolution") resolution = std::clamp(float(atof(v.c_str())), 0.4f, 1.3f);
+  else if (k == "flip") flip = v == "1";
+  else if (k == "splatScale") splatScale = std::clamp(float(atof(v.c_str())), 0.5f, 2.f);
+  else if (k == "server") server = v;
+  else if (k == "foveation") foveation = std::clamp(atoi(v.c_str()), 0, 3);
+  else if (k == "autoQuality") autoQuality = v == "1";
+  else if (k == "maxRadius") maxRadius = std::clamp(float(atof(v.c_str())), 32.f, 2048.f);
+  else if (k == "refresh") refresh = std::clamp(atoi(v.c_str()), 60, 144);
 }
 
 void Settings::save(const std::string& path) const {
   std::ofstream f(path);
   f << "walk=" << (walk ? 1 : 0) << "\nwalkGain=" << walkGain << "\nbudget=" << budget
     << "\nresolution=" << resolution << "\nflip=" << (flip ? 1 : 0) << "\nsplatScale=" << splatScale
-    << "\nserver=" << server << "\n";
+    << "\nserver=" << server << "\nfoveation=" << foveation << "\nrefresh=" << refresh
+    << "\nautoQuality=" << (autoQuality ? 1 : 0) << "\n";
 }
 
 // ------------------------------------------------------------------ lifecycle
 
 App::App(PlatformHooks hooks) : hooks_(std::move(hooks)) {
   settings_.load(hooks_.settingsPath);
+  for (const std::string& o : hooks_.overrides) {
+    size_t eq = o.find('=');
+    if (eq != std::string::npos) settings_.set(o.substr(0, eq), o.substr(eq + 1));
+  }
 }
 
 App::~App() { shutdown(); }
@@ -193,6 +207,14 @@ void App::initXr() {
   if ((hasFormatList_ = has(XR_KHR_VULKAN_SWAPCHAIN_FORMAT_LIST_EXTENSION_NAME)))
     enable.push_back(XR_KHR_VULKAN_SWAPCHAIN_FORMAT_LIST_EXTENSION_NAME);
   if ((hasFrameController_ = has(kFrameControllerExt))) enable.push_back(kFrameControllerExt);
+  hasFoveation_ = has(XR_FB_FOVEATION_EXTENSION_NAME) && has(XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME) &&
+                  has(XR_FB_FOVEATION_VULKAN_EXTENSION_NAME) && has(XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME);
+  if (hasFoveation_)
+    for (const char* e : {XR_FB_FOVEATION_EXTENSION_NAME, XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME,
+                          XR_FB_FOVEATION_VULKAN_EXTENSION_NAME, XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME})
+      enable.push_back(e);
+  if ((hasRefresh_ = has(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME))) enable.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+  if ((hasPerfSettings_ = has(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME))) enable.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
 
   XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
   ci.next = hooks_.instanceNext;
@@ -205,8 +227,8 @@ void App::initXr() {
   XR_CHECK(xrCreateInstance(&ci, &instance_));
   XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
   xrGetInstanceProperties(instance_, &ip);
-  LOGI("OpenXR runtime: %s (local_floor %d, format_list %d, frame_controller %d)", ip.runtimeName, hasLocalFloor_,
-       hasFormatList_, hasFrameController_);
+  LOGI("OpenXR runtime: %s (local_floor %d, format_list %d, frame_controller %d, foveation %d, refresh %d)",
+       ip.runtimeName, hasLocalFloor_, hasFormatList_, hasFrameController_, hasFoveation_, hasRefresh_);
 
   XrSystemGetInfo sgi{XR_TYPE_SYSTEM_GET_INFO};
   sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
@@ -257,6 +279,28 @@ void App::initXr() {
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
   dci.queueCreateInfoCount = 1;
   dci.pQueueCreateInfos = &qci;
+  // Foveated rendering needs fragment density maps on the Vulkan side too.
+  VkPhysicalDeviceFragmentDensityMapFeaturesEXT fdmFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT};
+  const char* fdmExt = VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME;
+  if (hasFoveation_) {
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.pNext = &fdmFeat;
+    vkGetPhysicalDeviceFeatures2(vkPhys_, &f2);
+    uint32_t en = 0;
+    vkEnumerateDeviceExtensionProperties(vkPhys_, nullptr, &en, nullptr);
+    std::vector<VkExtensionProperties> dexts(en);
+    vkEnumerateDeviceExtensionProperties(vkPhys_, nullptr, &en, dexts.data());
+    bool ext = std::any_of(dexts.begin(), dexts.end(), [&](auto& e) { return strcmp(e.extensionName, fdmExt) == 0; });
+    if (ext && fdmFeat.fragmentDensityMap) {
+      fdmFeat.fragmentDensityMapDynamic = VK_FALSE;
+      fdmFeat.fragmentDensityMapNonSubsampledImages = VK_FALSE;
+      dci.pNext = &fdmFeat;
+      dci.enabledExtensionCount = 1;
+      dci.ppEnabledExtensionNames = &fdmExt;
+    } else {
+      hasFoveation_ = false;
+    }
+  }
   XrVulkanDeviceCreateInfoKHR xdci{XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
   xdci.systemId = system_;
   xdci.pfnGetInstanceProcAddr = &vkGetInstanceProcAddr;
@@ -411,8 +455,11 @@ void App::initSwapchains() {
   viewConfigs_.assign(n, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
   XR_CHECK(xrEnumerateViewConfigurationViews(instance_, system_, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, n, &n, viewConfigs_.data()));
   if (n != 2) throw std::runtime_error("Expected two views");
-  swW_ = viewConfigs_[0].recommendedImageRectWidth;
-  swH_ = viewConfigs_[0].recommendedImageRectHeight;
+  // The resolution setting scales the swapchain itself (not a sub-rectangle), so the foveated
+  // region stays centred on the lens.
+  const XrViewConfigurationView& vc = viewConfigs_[0];
+  swW_ = std::min(vc.maxImageRectWidth, uint32_t(float(vc.recommendedImageRectWidth) * settings_.resolution)) & ~1u;
+  swH_ = std::min(vc.maxImageRectHeight, uint32_t(float(vc.recommendedImageRectHeight) * settings_.resolution)) & ~1u;
 
   uint32_t fn = 0;
   XR_CHECK(xrEnumerateSwapchainFormats(session_, 0, &fn, nullptr));
@@ -434,10 +481,9 @@ void App::initSwapchains() {
   if (storage == VK_FORMAT_UNDEFINED) {
     storage = view = VkFormat(formats[0]);
     linear = true;
-  } else if (!hasFormatList_) {
-    view = storage;
-    linear = true;  // shaders convert to linear and the sRGB view encodes again
   }
+  // XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT is core, so the UNORM view works without
+  // XR_KHR_vulkan_swapchain_format_list; the list is only a hint for the runtime.
   LOGI("Swapchain %ux%u format %d view %d linear %d", swW_, swH_, int(storage), int(view), linear);
 
   for (int eye = 0; eye < 2; eye++) {
@@ -452,21 +498,74 @@ void App::initSwapchains() {
     ci.mipCount = 1;
     VkFormat list[2] = {storage, view};
     XrVulkanSwapchainFormatListCreateInfoKHR fl{XR_TYPE_VULKAN_SWAPCHAIN_FORMAT_LIST_CREATE_INFO_KHR};
-    if (view != storage) {
-      ci.usageFlags |= XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT;
+    XrSwapchainCreateInfoFoveationFB fov{XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB};
+    const void** tail = &ci.next;
+    if (view != storage) ci.usageFlags |= XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT;
+    if (view != storage && hasFormatList_) {
       fl.viewFormatCount = 2;
       fl.viewFormats = list;
-      ci.next = &fl;
+      *tail = &fl;
+      tail = const_cast<const void**>(&fl.next);
+    }
+    if (hasFoveation_) {
+      fov.flags = XR_SWAPCHAIN_CREATE_FOVEATION_FRAGMENT_DENSITY_MAP_BIT_FB;
+      *tail = &fov;
     }
     XR_CHECK(xrCreateSwapchain(session_, &ci, &swapchains_[eye]));
     uint32_t in = 0;
     XR_CHECK(xrEnumerateSwapchainImages(swapchains_[eye], 0, &in, nullptr));
     std::vector<XrSwapchainImageVulkan2KHR> imgs(in, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
+    std::vector<XrSwapchainImageFoveationVulkanFB> fdm(in, {XR_TYPE_SWAPCHAIN_IMAGE_FOVEATION_VULKAN_FB});
+    if (hasFoveation_)
+      for (uint32_t i = 0; i < in; i++) imgs[i].next = &fdm[i];
     XR_CHECK(xrEnumerateSwapchainImages(swapchains_[eye], in, &in, reinterpret_cast<XrSwapchainImageBaseHeader*>(imgs.data())));
-    std::vector<VkImage> vk;
+    std::vector<VkImage> vk, maps;
     for (auto& i : imgs) vk.push_back(i.image);
-    renderer_.setTargets(eye, vk, view, swW_, swH_, linear);
+    if (hasFoveation_)
+      for (auto& f : fdm)
+        if (f.image) maps.push_back(f.image);
+    if (eye == 0 && !maps.empty()) LOGI("Foveation density map %ux%u", fdm[0].width, fdm[0].height);
+    renderer_.setTargets(eye, vk, view, swW_, swH_, linear, maps);
   }
+  applyFoveation();
+}
+
+void App::destroySwapchains() {
+  for (int eye = 0; eye < 2; eye++) {
+    renderer_.clearTarget(eye);
+    if (swapchains_[eye]) xrDestroySwapchain(swapchains_[eye]);
+    swapchains_[eye] = XR_NULL_HANDLE;
+  }
+}
+
+void App::applyFoveation() {
+  if (!hasFoveation_) return;
+  PFN_xrCreateFoveationProfileFB create;
+  PFN_xrDestroyFoveationProfileFB destroy;
+  PFN_xrUpdateSwapchainFB update;
+  xrGetInstanceProcAddr(instance_, "xrCreateFoveationProfileFB", reinterpret_cast<PFN_xrVoidFunction*>(&create));
+  xrGetInstanceProcAddr(instance_, "xrDestroyFoveationProfileFB", reinterpret_cast<PFN_xrVoidFunction*>(&destroy));
+  xrGetInstanceProcAddr(instance_, "xrUpdateSwapchainFB", reinterpret_cast<PFN_xrVoidFunction*>(&update));
+  XrFoveationLevelProfileCreateInfoFB level{XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB};
+  level.level = XrFoveationLevelFB(settings_.foveation);
+  level.verticalOffset = 0;
+  level.dynamic = XR_FOVEATION_DYNAMIC_DISABLED_FB;
+  XrFoveationProfileCreateInfoFB pci{XR_TYPE_FOVEATION_PROFILE_CREATE_INFO_FB};
+  pci.next = &level;
+  XrFoveationProfileFB profile;
+  XrResult r = create(session_, &pci, &profile);
+  if (XR_FAILED(r)) {
+    LOGE("xrCreateFoveationProfileFB: %d", int(r));
+    return;
+  }
+  for (XrSwapchain sc : swapchains_) {
+    XrSwapchainStateFoveationFB st{XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB};
+    st.profile = profile;
+    r = update(sc, reinterpret_cast<XrSwapchainStateBaseHeaderFB*>(&st));
+    LOGI("Foveation level %d: %d", settings_.foveation, int(r));
+  }
+  if (foveationProfile_) destroy(foveationProfile_);
+  foveationProfile_ = profile;
 }
 
 void App::shutdown() {
@@ -499,6 +598,40 @@ bool App::pollEvents() {
         bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
         XR_CHECK(xrBeginSession(session_, &bi));
         running_ = true;
+        if (hasPerfSettings_) {
+          // Splats are GPU-heavy: ask for sustained high clocks (the CPU sorter benefits too).
+          PFN_xrPerfSettingsSetPerformanceLevelEXT setLevel;
+          xrGetInstanceProcAddr(instance_, "xrPerfSettingsSetPerformanceLevelEXT", reinterpret_cast<PFN_xrVoidFunction*>(&setLevel));
+          setLevel(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+          setLevel(session_, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+        }
+        if (hasRefresh_) {
+          PFN_xrEnumerateDisplayRefreshRatesFB enumRates;
+          PFN_xrRequestDisplayRefreshRateFB request;
+          xrGetInstanceProcAddr(instance_, "xrEnumerateDisplayRefreshRatesFB", reinterpret_cast<PFN_xrVoidFunction*>(&enumRates));
+          xrGetInstanceProcAddr(instance_, "xrRequestDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction*>(&request));
+          uint32_t rn = 0;
+          enumRates(session_, 0, &rn, nullptr);
+          refreshRates_.resize(rn);
+          enumRates(session_, rn, &rn, refreshRates_.data());
+          std::string rates;
+          for (float r : refreshRates_) rates += std::to_string(int(r)) + " ";
+          for (float r : refreshRates_)
+            if (std::fabs(r - float(settings_.refresh)) < 1) {
+              LOGI("Refresh rates %s-> request %d: %d", rates.c_str(), int(r), int(request(session_, r)));
+            }
+          buildRows();
+        }
+      } else if (state_ == XR_SESSION_STATE_FOCUSED && hasRefresh_) {
+        // Quest applies a rate requested before focus only sometimes; ask again.
+        PFN_xrRequestDisplayRefreshRateFB request;
+        PFN_xrGetDisplayRefreshRateFB get;
+        xrGetInstanceProcAddr(instance_, "xrRequestDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction*>(&request));
+        xrGetInstanceProcAddr(instance_, "xrGetDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction*>(&get));
+        XrResult rr = request(session_, float(settings_.refresh));
+        float cur = 0;
+        get(session_, &cur);
+        LOGI("Focused: requested %d Hz (%d), now %.0f Hz", settings_.refresh, int(rr), cur);
       } else if (state_ == XR_SESSION_STATE_STOPPING) {
         xrEndSession(session_);
         running_ = false;
@@ -516,13 +649,33 @@ bool App::pollEvents() {
 // ------------------------------------------------------------------ per frame
 
 void App::frame() {
+  if (swapchainsDirty_) {
+    swapchainsDirty_ = false;
+    destroySwapchains();
+    initSwapchains();
+  }
   XrFrameState fs{XR_TYPE_FRAME_STATE};
   XR_CHECK(xrWaitFrame(session_, nullptr, &fs));
   XR_CHECK(xrBeginFrame(session_, nullptr));
   XrTime t = fs.predictedDisplayTime;
+  if (fs.predictedDisplayPeriod > 0) displayHz_ = float(1e9 / double(fs.predictedDisplayPeriod));
   float dt = lastTime_ ? std::clamp(float(double(t - lastTime_) * 1e-9), 0.f, 0.1f) : 0.f;
-  if (dt > 0) fps_ = fps_ * 0.95f + 0.05f / dt;
+  // Frames actually shown per second, over half-second windows.
+  fpsFrames_++;
+  fpsTime_ += dt;
+  if (fpsTime_ >= 0.5f) {
+    fps_ = float(fpsFrames_) / fpsTime_;
+    fpsFrames_ = 0;
+    fpsTime_ = 0;
+  }
   lastTime_ = t;
+  static double lastLog = 0;
+  if (scene_ && now() - lastLog > 5) {
+    lastLog = now();
+    LOGI("perf: %.0f fps (display %.0f), %u drawn, sort %.0f ms, budget %u, res %.2f, radius cap %.0f", fps_,
+         displayHz_, renderer_.drawnSplats(), sorter_.lastPassMs(), settings_.autoQuality ? std::min(budgetCap_, settings_.budget) : settings_.budget, settings_.resolution,
+         settings_.autoQuality ? radiusCap_ : settings_.maxRadius);
+  }
 
   syncInput(t);
   update(dt, t);
@@ -544,8 +697,7 @@ void App::frame() {
 
   if (render) {
     Mat4 model = sceneModel();
-    uint32_t rw = std::max(64u, uint32_t(float(swW_) * settings_.resolution));
-    uint32_t rh = std::max(64u, uint32_t(float(swH_) * settings_.resolution));
+    uint32_t rw = swW_, rh = swH_;
 
     // Ask the sorter for the next order from the midpoint between the eyes.
     if (scene_) {
@@ -556,7 +708,7 @@ void App::frame() {
       sv.eye = inv.point(eyeMid);
       sv.forward = normalize(inv.dir(fwd));
       sv.pxPerUnit = float(rw) / (views[0].fov.angleRight - views[0].fov.angleLeft);
-      sv.budget = settings_.budget;
+      sv.budget = settings_.autoQuality ? std::min(budgetCap_, settings_.budget) : settings_.budget;
       sorter_.request(sv);
     }
 
@@ -610,15 +762,19 @@ void App::frame() {
       wi.timeout = XR_INFINITE_DURATION;
       XR_CHECK(xrWaitSwapchainImage(swapchains_[eye], &wi));
     }
-    renderer_.beginFrame(sorter_);
+    EyeView ev[2];
     for (int eye = 0; eye < 2; eye++) {
       const XrView& v = views[eye];
-      EyeView ev;
       Vec3 p = toVec(v.pose.position) + Vec3(0, floorOffset_, 0);
-      ev.view = Mat4::trs(p, toQuat(v.pose.orientation), 1).inverseTRS();
-      ev.proj = Mat4::projection(v.fov.angleLeft, v.fov.angleRight, v.fov.angleUp, v.fov.angleDown, 0.05f);
-      ev.rect = {{0, 0}, {rw, rh}};
-      renderer_.drawEye(eye, idx[eye], ev, model, settings_.splatScale, prims);
+      ev[eye].view = Mat4::trs(p, toQuat(v.pose.orientation), 1).inverseTRS();
+      ev[eye].proj = Mat4::projection(v.fov.angleLeft, v.fov.angleRight, v.fov.angleUp, v.fov.angleDown, 0.05f);
+      ev[eye].rect = {{0, 0}, {rw, rh}};
+    }
+    renderer_.beginFrame(sorter_);
+    renderer_.project(ev, model, settings_.splatScale, settings_.autoQuality ? radiusCap_ : settings_.maxRadius);
+    for (int eye = 0; eye < 2; eye++) {
+      const XrView& v = views[eye];
+      renderer_.drawEye(eye, idx[eye], ev[eye], prims);
       pv[eye].pose = v.pose;
       pv[eye].fov = v.fov;
       pv[eye].subImage.swapchain = swapchains_[eye];
@@ -710,6 +866,20 @@ void App::syncInput(XrTime t) {
 
 void App::update(float dt, XrTime) {
   checkLoad();
+  // Auto quality: the cost is dominated by splats that cover a lot of the screen, so while
+  // frames are being missed, cap their on-screen radius; give it back when there's headroom.
+  qualityTimer_ += dt;
+  if (settings_.autoQuality && scene_ && qualityTimer_ > 0.4f) {
+    qualityTimer_ = 0;
+    // Then trim the splat budget once the cap is at its floor; restore in reverse order.
+    if (fps_ < displayHz_ * 0.93f) {
+      if (radiusCap_ > 96.f) radiusCap_ = std::max(96.f, radiusCap_ * 0.85f);
+      else budgetCap_ = std::max(250'000u, uint32_t(float(budgetCap_) * 0.85f));
+    } else if (fps_ > displayHz_ * 0.98f) {
+      if (budgetCap_ < settings_.budget) budgetCap_ = std::min(settings_.budget, uint32_t(float(budgetCap_) * 1.06f));
+      else radiusCap_ = std::min(settings_.maxRadius, radiusCap_ * 1.08f);
+    }
+  }
   bool menuPressed = hands_[0].menuDown || hands_[1].menuDown || hands_[0].secondaryDown || hands_[1].secondaryDown;
   if (menuPressed) {
     if (menuOpen_) menuOpen_ = false;
@@ -965,8 +1135,12 @@ void App::buildRows() {
   add("Settings", "", ROW_NONE, true);
   add("Movement", settings_.walk ? "Walk (room scale)" : "Fly", ROW_MOVE);
   if (settings_.walk) add("Walk speed", std::to_string(settings_.walkGain) + "x", ROW_GAIN);
+  add("Auto quality (keeps frame rate)", settings_.autoQuality ? "On" : "Off", ROW_AUTO);
   add("Splat budget", fmtCount(settings_.budget), ROW_BUDGET);
-  add("Resolution", std::to_string(int(std::lround(settings_.resolution * 100))) + "%", ROW_RES);
+  add("Resolution", std::to_string(swW_) + " x " + std::to_string(swH_) + " (" +
+      std::to_string(int(std::lround(settings_.resolution * 100))) + "%)", ROW_RES);
+  if (hasFoveation_) add("Foveated rendering", kFoveationNames[settings_.foveation], ROW_FOV);
+  if (refreshRates_.size() > 1) add("Refresh rate", std::to_string(settings_.refresh) + " Hz", ROW_HZ);
   add("Scene is upside down (Y-down)", settings_.flip ? "On" : "Off", ROW_FLIP);
   add("Splat size", std::to_string(int(std::lround(settings_.splatScale * 100))) + "%", ROW_SIZE);
   add("Reset view", "", ROW_RESET);
@@ -1003,6 +1177,18 @@ void App::redrawPanel() {
   renderer_.setPanelPixels(panel_.draw("SplatQuest", statusLine(), rows_, selected_, scroll_, footer));
 }
 
+void App::cycleRefresh(int dir) {
+  if (refreshRates_.empty()) return;
+  size_t i = 0;
+  for (size_t k = 0; k < refreshRates_.size(); k++)
+    if (std::fabs(refreshRates_[k] - float(settings_.refresh)) < 1) i = k;
+  i = (i + refreshRates_.size() + (dir < 0 ? -1 : 1)) % refreshRates_.size();
+  settings_.refresh = int(std::lround(refreshRates_[i]));
+  PFN_xrRequestDisplayRefreshRateFB request;
+  xrGetInstanceProcAddr(instance_, "xrRequestDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction*>(&request));
+  request(session_, refreshRates_[i]);
+}
+
 void App::activateRow(int row) {
   if (row < 0 || row >= int(rows_.size()) || rows_[row].heading) return;
   int a = rowAction_[row];
@@ -1015,7 +1201,10 @@ void App::activateRow(int row) {
     case ROW_MOVE: settings_.walk = !settings_.walk; placeScene(); break;
     case ROW_GAIN: settings_.walkGain = cycle(kGains, settings_.walkGain, dir); break;
     case ROW_BUDGET: settings_.budget = cycle(kBudgets, settings_.budget, dir); break;
-    case ROW_RES: settings_.resolution = cycle(kResolutions, settings_.resolution, dir); break;
+    case ROW_RES: settings_.resolution = cycle(kResolutions, settings_.resolution, dir); swapchainsDirty_ = true; break;
+    case ROW_FOV: settings_.foveation = cycle(kFoveation, settings_.foveation, dir); applyFoveation(); break;
+    case ROW_HZ: cycleRefresh(dir); break;
+    case ROW_AUTO: settings_.autoQuality = !settings_.autoQuality; radiusCap_ = settings_.maxRadius; break;
     case ROW_FLIP: settings_.flip = !settings_.flip; placeScene(); break;
     case ROW_SIZE: settings_.splatScale = cycle(kSizes, settings_.splatScale, dir); break;
     case ROW_RESET: resetView(); menuOpen_ = false; break;
@@ -1070,10 +1259,18 @@ void App::updateMenu(float dt) {
     changed = true;
   } else if (navRepeat_ <= 0 && std::fabs(sx) > 0.7f && selected_ < int(rowAction_.size()) && rowAction_[selected_] < 0) {
     int a = rowAction_[selected_];
-    if (a == ROW_BUDGET || a == ROW_RES || a == ROW_SIZE || a == ROW_GAIN) {
+    if (a == ROW_BUDGET || a == ROW_RES || a == ROW_SIZE || a == ROW_GAIN || a == ROW_FOV || a == ROW_HZ) {
       int dir = sx > 0 ? 1 : -1;
       if (a == ROW_BUDGET) settings_.budget = cycle(kBudgets, settings_.budget, dir);
-      if (a == ROW_RES) settings_.resolution = cycle(kResolutions, settings_.resolution, dir);
+      if (a == ROW_RES) {
+        settings_.resolution = cycle(kResolutions, settings_.resolution, dir);
+        swapchainsDirty_ = true;
+      }
+      if (a == ROW_FOV) {
+        settings_.foveation = cycle(kFoveation, settings_.foveation, dir);
+        applyFoveation();
+      }
+      if (a == ROW_HZ) cycleRefresh(dir);
       if (a == ROW_SIZE) settings_.splatScale = cycle(kSizes, settings_.splatScale, dir);
       if (a == ROW_GAIN) settings_.walkGain = cycle(kGains, settings_.walkGain, dir);
       settings_.save(hooks_.settingsPath);

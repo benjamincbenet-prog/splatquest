@@ -101,7 +101,9 @@ int renderTest(const std::string& file, const std::string& out, uint32_t w, uint
     LOGI("Sort pass %.1f ms, %u splats kept", sorter.lastPassMs(), sorter.lastCount());
 
     r.beginFrame(sorter);
-    r.drawEye(0, 0, ev, model, 1.f, {});
+    EyeView both[2] = {ev, ev};
+    r.project(both, model, 1.f, getenv("SPLATQUEST_MAXR") ? float(atof(getenv("SPLATQUEST_MAXR"))) : 512.f);
+    r.drawEye(0, 0, ev, {});
     r.endFrame();
     auto px = r.readback(0, w, h);
     FILE* f = fopen(out.c_str(), "wb");

@@ -20,8 +20,47 @@ than memory, and stream them from disk or from `serve.py` over HTTP.
   (the standard 3DGS EWA projection), and the fragment shader blends premultiplied Gaussians.
 - **Colour.** Rendering goes to an sRGB swapchain through a UNORM view, so splats blend in
   sRGB as they were trained.
+- **Projection.** A compute pass projects each splat once per eye (the standard 3DGS EWA
+  projection) into a 24-byte screen-space record. The vertex shader only reads that record,
+  which matters on tiling GPUs because they re-run the vertex shader for every tile a quad touches.
+- **Quad size.** Quads are sized by opacity (out to alpha 1/255, at most √8 σ) and capped at a
+  maximum on-screen radius.
+- **Foveation and clocks.** `XR_FB_foveation` (Vulkan fragment density maps) and sustained-high
+  CPU/GPU levels are used where the runtime offers them.
 - **Limits.** Only spherical harmonics band 0 (base colour) is used. Compressed SuperSplat
   `.ply` files are not supported yet.
+
+## Performance (Quest 3)
+
+Cost is dominated by splats that cover a lot of the screen. Measured on the 1.49M-splat Room
+scan, viewed from inside the room at 85% of the recommended resolution:
+
+| Radius cap | Frame rate |
+|---|---|
+| 512 px | about 25 fps |
+| 128 px | about 35 fps |
+| 64 px | about 68 fps |
+
+Splat count matters much less, and foveation made no measurable difference.
+
+**Auto quality** (on by default) handles this:
+
+- While frames are missed, it shrinks the radius cap (down to 96 px), then the splat budget
+  (down to 250k).
+- When there's headroom, it restores both.
+
+On the Room scan this gives about 60 fps at the Quest's 90 Hz. The app requests 72 Hz, but
+the Quest kept 90 Hz in testing. Turn Auto quality off in the menu for full quality at a lower
+frame rate.
+
+Measure a launch with:
+
+```bash
+tools/quest_perf.sh /sdcard/Download/scan.ply resolution=0.85 foveation=2
+```
+
+This launches the app with those settings overrides (passed as intent extras) and prints the
+app's and the compositor's frame rates.
 
 ## Files
 
