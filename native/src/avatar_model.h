@@ -13,6 +13,7 @@ enum HumanBone {
   HB_R_SHOULDER, HB_R_UPPER_ARM, HB_R_LOWER_ARM, HB_R_HAND, HB_R_MIDDLE,
   HB_L_UPPER_LEG, HB_L_LOWER_LEG, HB_L_FOOT,
   HB_R_UPPER_LEG, HB_R_LOWER_LEG, HB_R_FOOT,
+  HB_L_INDEX, HB_L_LITTLE, HB_R_INDEX, HB_R_LITTLE,  // proximals: give the palm's orientation
   HB_COUNT
 };
 

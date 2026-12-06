@@ -50,6 +50,10 @@ const std::vector<std::vector<const char*>> kBoneNames = {
     {"rightupleg", "rightupperleg", "rupperleg", "upperlegr", "thighr", "rightthigh"},
     {"rightleg", "rightlowerleg", "rlowerleg", "lowerlegr", "calfr", "rightcalf", "rightknee"},
     {"rightfoot", "rfoot", "footr"},
+    {"lefthandindex1", "leftindexproximal", "lindex1", "index1l"},
+    {"lefthandpinky1", "leftlittleproximal", "llittle1", "little1l", "pinky1l"},
+    {"righthandindex1", "rightindexproximal", "rindex1", "index1r"},
+    {"righthandpinky1", "rightlittleproximal", "rlittle1", "little1r", "pinky1r"},
 };
 
 // VRM humanoid bone names, in HumanBone order.
@@ -57,7 +61,8 @@ const char* kVrmNames[HB_COUNT] = {
     "hips", "spine", "chest", "upperChest", "neck", "head",
     "leftShoulder", "leftUpperArm", "leftLowerArm", "leftHand", "leftMiddleProximal",
     "rightShoulder", "rightUpperArm", "rightLowerArm", "rightHand", "rightMiddleProximal",
-    "leftUpperLeg", "leftLowerLeg", "leftFoot", "rightUpperLeg", "rightLowerLeg", "rightFoot"};
+    "leftUpperLeg", "leftLowerLeg", "leftFoot", "rightUpperLeg", "rightLowerLeg", "rightFoot",
+    "leftIndexProximal", "leftLittleProximal", "rightIndexProximal", "rightLittleProximal"};
 
 int vrmBoneIndex(const std::string& n) {
   for (int i = 0; i < HB_COUNT; i++)
@@ -557,13 +562,37 @@ void AvatarPose::update(const BodyInput& in, float dt) {
       twoBone(up, lo, hand, pos(up) + B.rotate(Vec3(sx * 0.12f * len, -0.95f * len, 0.05f * len)), pole);
       continue;
     }
-    Vec3 wrist = gripPos + gripRot.rotate(Vec3(0, 0, 0.06f) * in.worldScale);
+    // OpenXR grip pose: -Z runs through the closed fist from little finger to thumb, the palm
+    // faces +X (left hand) / -X (right hand), so the fingers (wrist -> knuckles) point along -Y
+    // and the wrist sits behind the grip along +Y.
+    Vec3 wrist = gripPos + gripRot.rotate(Vec3(0, 0.07f, 0) * in.worldScale);
     twoBone(up, lo, hand, wrist, pole);
-    // Rest hand in body space -> fingers forward (-Z), palm facing the body's midline.
-    Vec3 fingers = mid >= 0 ? restPos[side ? HB_R_MIDDLE : HB_L_MIDDLE] - restPos[side ? HB_R_HAND : HB_L_HAND]
-                            : restPos[side ? HB_R_HAND : HB_L_HAND] - restPos[side ? HB_R_LOWER_ARM : HB_L_LOWER_ARM];
-    Quat c = Quat::axisAngle({0, 0, 1}, side ? -1.5708f : 1.5708f) * Quat::fromTo(bInv.rotate(fingers), {0, 0, -1});
-    setGlobalRot(hand, (gripRot * c * bInv * rest[side ? HB_R_HAND : HB_L_HAND]).normalized());
+    int hb0 = side ? HB_R_HAND : HB_L_HAND;
+    Vec3 f = mid >= 0 ? restPos[side ? HB_R_MIDDLE : HB_L_MIDDLE] - restPos[hb0]
+                      : restPos[hb0] - restPos[side ? HB_R_LOWER_ARM : HB_L_LOWER_ARM];
+    f = normalize(bInv.rotate(f));
+    // Rest palm normal (out of the palm), from the index and little finger knuckles; palms down
+    // if the rig doesn't have them.
+    int ix = side ? HB_R_INDEX : HB_L_INDEX, lt = side ? HB_R_LITTLE : HB_L_LITTLE;
+    Vec3 n(0, -1, 0);
+    if (hb[ix] >= 0 && hb[lt] >= 0) {
+      Vec3 across = bInv.rotate(restPos[ix] - restPos[lt]);
+      n = side ? cross(across, f) : cross(f, across);
+    }
+    n = normalize(n - f * dot(n, f));
+    // Rotation taking (fingers, palm normal) at rest to (-Y, +-X) in the grip frame.
+    Vec3 tf(0, -1, 0), tn(side ? -1.f : 1.f, 0, 0);
+    Vec3 a3 = cross(f, n), b3 = cross(tf, tn);
+    Mat4 ma = Mat4::identity(), mb = Mat4::identity();
+    for (int r = 0; r < 3; r++) {
+      ma.at(r, 0) = (&f.x)[r]; ma.at(r, 1) = (&n.x)[r]; ma.at(r, 2) = (&a3.x)[r];
+      mb.at(r, 0) = (&tf.x)[r]; mb.at(r, 1) = (&tn.x)[r]; mb.at(r, 2) = (&b3.x)[r];
+    }
+    Mat4 maT = Mat4::identity();
+    for (int r = 0; r < 3; r++)
+      for (int c2 = 0; c2 < 3; c2++) maT.at(r, c2) = ma.at(c2, r);
+    Quat c = (mb * maT).rotation();
+    setGlobalRot(hand, (gripRot * c * bInv * rest[hb0]).normalized());
   }
 
   // Legs: feet stay planted and step when the body moves away from them.
