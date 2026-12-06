@@ -684,8 +684,10 @@ void App::frame() {
   static double lastLog = 0;
   if (scene_ && now() - lastLog > 5) {
     lastLog = now();
-    LOGI("voice %d/%d | head %d room %d | perf: %.0f fps (display %.0f), %u drawn, sort %.0f ms, budget %u, res %.2f, radius cap %.0f",
-         int(voice_.running()), int(voice_.talking()), int(headValid_), int(roomClient_.active()), fps_,
+    float loudest = 0;
+    for (auto& [id, p] : peers_) loudest = std::max(loudest, voice_.level(id));
+    LOGI("voice %d/%d mic %.2f peers %.2f | head %d room %d | perf: %.0f fps (display %.0f), %u drawn, sort %.0f ms, budget %u, res %.2f, radius cap %.0f",
+         int(voice_.running()), int(voice_.talking()), voice_.micLevel(), loudest, int(headValid_), int(roomClient_.active()), fps_,
          displayHz_, renderer_.drawnSplats(), sorter_.lastPassMs(), settings_.autoQuality ? std::min(budgetCap_, settings_.budget) : settings_.budget, settings_.resolution,
          settings_.autoQuality ? radiusCap_ : settings_.maxRadius);
   }

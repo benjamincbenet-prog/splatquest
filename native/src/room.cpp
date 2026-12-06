@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstring>
 #include <stdexcept>
 
@@ -15,7 +16,9 @@
 
 namespace {
 
-constexpr uint8_t HELLO = 1, POSE = 2, PROFILE = 3, SCENE = 4, VOICE = 5;
+// Client -> server message types. (Named apart from RoomClient::Kind, the server -> client
+// types, which would otherwise shadow them inside RoomClient's methods.)
+constexpr uint8_t SEND_HELLO = 1, SEND_POSE = 2, SEND_PROFILE = 3, SEND_SCENE = 4, SEND_VOICE = 5;
 constexpr int DISCOVERY_PORT = 8089;
 
 struct HostPort {
@@ -258,15 +261,15 @@ void RoomClient::sendPose(const std::vector<uint8_t>& pose) {
   cv_.notify_one();
 }
 
-void RoomClient::sendProfile(const std::string& profile) { queue(PROFILE, profile); }
-void RoomClient::sendScene(const std::string& scene) { queue(SCENE, scene); }
+void RoomClient::sendProfile(const std::string& profile) { queue(SEND_PROFILE, profile); }
+void RoomClient::sendScene(const std::string& scene) { queue(SEND_SCENE, scene); }
 
 void RoomClient::sendVoice(const std::vector<uint8_t>& frame) {
   {
     std::lock_guard<std::mutex> l(mu_);
     if (out_.size() > 50) return;  // the link is backed up: drop audio rather than lag
   }
-  queue(VOICE, std::string(frame.begin(), frame.end()));
+  queue(SEND_VOICE, std::string(frame.begin(), frame.end()));
 }
 
 std::vector<RoomClient::Event> RoomClient::poll() {
@@ -290,19 +293,24 @@ void RoomClient::writeLoop() {
         uint32_t len = uint32_t(pose_.size() + 1);
         frame.resize(5 + pose_.size());
         memcpy(frame.data(), &len, 4);
-        frame[4] = POSE;
+        frame[4] = SEND_POSE;
         memcpy(frame.data() + 5, pose_.data(), pose_.size());
         posePending_ = false;
       }
     }
     int fd = fd_;
-    if (fd < 0) return;
+    if (fd < 0) {
+      LOGE("Room writer: no socket");
+      return;
+    }
     try {
       sendAll(fd, frame.data(), frame.size());
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+      LOGE("Room writer stopped: %s (errno %d)", e.what(), errno);
       return;  // the reader notices and reports
     }
   }
+  LOGI("Room writer done");
 }
 
 void RoomClient::readLoop() {
@@ -319,7 +327,7 @@ void RoomClient::readLoop() {
     sendAll(fd, req.data(), req.size());
     long long len;
     if (readHead(fd, &len) != 200) throw std::runtime_error("The server has no room relay (update serve.py)");
-    queue(HELLO, hello_);
+    queue(SEND_HELLO, hello_);
     writer_ = std::thread([this] { writeLoop(); });
     std::vector<uint8_t> buf;
     while (running_) {

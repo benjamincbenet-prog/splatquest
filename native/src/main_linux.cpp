@@ -18,6 +18,26 @@
 
 int renderTest(const std::string& file, const std::string& out, uint32_t w, uint32_t h);
 
+#include "room.h"
+
+// --room-test http://server room: joins, sends poses for 5 s, prints what arrives.
+static int roomTest(const std::string& server, const std::string& room) {
+  RoomClient rc;
+  rc.join(server, room, "name=RoomTest\ncolor=#ffffff\n");
+  for (int i = 0; i < 100; i++) {
+    std::vector<uint8_t> pose(104, 0);
+    uint32_t v = 1;
+    memcpy(pose.data(), &v, 4);
+    float y = 1.6f;
+    memcpy(pose.data() + 8, &y, 4);
+    rc.sendPose(pose);
+    for (auto& e : rc.poll())
+      if (e.kind != RoomClient::POSE && e.kind != RoomClient::VOICE) LOGI("event %d from %u: %s", int(e.kind), e.id, e.text.c_str());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  return 0;
+}
+
 namespace {
 std::atomic<bool> g_quit{false};
 void onSignal(int) { g_quit = true; }
@@ -40,6 +60,7 @@ int main(int argc, char** argv) {
       uint32_t w = i + 4 < argc ? uint32_t(atoi(argv[i + 3])) : 1280, h = i + 4 < argc ? uint32_t(atoi(argv[i + 4])) : 960;
       return renderTest(argv[i + 1], argv[i + 2], w, h);
     }
+    if (a == "--room-test" && i + 2 < argc) return roomTest(argv[i + 1], argv[i + 2]);
     if (a == "--server" && i + 1 < argc) server = argv[++i];
     else if (a == "--room" && i + 1 < argc) room = argv[++i];
     else if (a[0] != '-') file = a;

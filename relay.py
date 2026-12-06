@@ -23,6 +23,7 @@ Avatar models are stored by content hash: PUT /avatars/<hash>, GET /avatars/<has
 """
 import base64
 import hashlib
+import os
 import re
 import struct
 import threading
@@ -33,6 +34,7 @@ WELCOME, JOIN, LEAVE, PEER_PROFILE, PEER_POSE, PEER_SCENE, PEER_VOICE = 10, 11, 
 MAX_FRAME = 1 << 20
 MAX_AVATAR = 64 << 20
 HASH_RE = re.compile(r"^[0-9a-f]{16}$")
+DEBUG = bool(os.environ.get("SPLATQUEST_RELAY_DEBUG"))
 
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -151,6 +153,8 @@ class Relay:
             self.drop(client)
 
     def handle(self, c: Client, kind: int, payload: bytes):
+        if DEBUG:
+            print(f"relay: client {c.id} room {c.room} kind {kind} {len(payload)} bytes", flush=True)
         if kind == HELLO and c.room is None:
             room, _, profile = payload.partition(b"\n")
             room = room.decode("utf-8", "replace").strip()[:64] or "lobby"
