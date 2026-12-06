@@ -388,7 +388,58 @@ void App::announceScene() {
   s = kvSet(s, "name", scene_->name);
   s = kvSet(s, "size", std::to_string(scene_->bytes));
   s = kvSet(s, "flip", settings_.flip ? "1" : "0");
+  char fl[32];
+  snprintf(fl, sizeof fl, "%.4f", sceneFloor());
+  s = kvSet(s, "floor", fl);
   roomClient_.sendScene(s);
+  shareSceneFile();
+}
+
+// Our scan isn't on the server: upload it so everyone in the room can open it, then announce
+// it again so they retry.
+void App::shareSceneFile() {
+  if (!scene_ || settings_.server.empty() || uploading_ || sceneEntry_.remote || sceneEntry_.location.empty()) return;
+  if (sceneOnServer_.count(scene_->name)) return;
+  for (const LibraryEntry& e : library_)
+    if (e.remote && e.name == scene_->name) {
+      sceneOnServer_.insert(e.name);
+      return;
+    }
+  std::string server = settings_.server, name = scene_->name, path = sceneEntry_.location;
+  std::string enc;
+  for (unsigned char c : name) {
+    if (isalnum(c) || strchr("-._~", c)) {
+      enc += char(c);
+    } else {
+      char b[4];
+      snprintf(b, sizeof b, "%%%02X", c);
+      enc += b;
+    }
+  }
+  uploading_ = true;
+  uploadSent_ = 0;
+  uploadTotal_ = scene_->bytes;
+  background([this, server, enc, path, name]() -> std::function<void()> {
+    std::string err;
+    try {
+      httpPutFile(server + "/splats/" + enc, path, uploadSent_);
+    } catch (const std::exception& e) {
+      err = e.what();
+    }
+    return [this, err, name] {
+      uploading_ = false;
+      if (err.empty() || err.find("409") != std::string::npos) {
+        sceneOnServer_.insert(name);
+        refreshLibrary();
+        if (err.empty()) message_ = "Shared " + name + " with the room.";
+        if (roomClient_.active() && scene_ && scene_->name == name) announceScene();
+      } else {
+        message_ = "Couldn't share " + name + ": " + err;
+      }
+      buildRows();
+      panelTimer_ = 0;
+    };
+  });
 }
 
 // Someone opened a scene: open the same file (by name, ideally same size) from this
@@ -398,17 +449,34 @@ void App::applyRoomScene(const std::string& scene) {
   if (name.empty()) return;
   uint64_t size = strtoull(kvGet(scene, "size").c_str(), nullptr, 10);
   std::string flip = kvGet(scene, "flip");
+  std::string floor = kvGet(scene, "floor");
+  if (!floor.empty()) {
+    hasRoomFloor_ = true;
+    roomFloor_ = float(atof(floor.c_str()));
+    roomFloorScene_ = name;
+  }
   if (!flip.empty() && (flip == "1") != settings_.flip) {
     settings_.flip = flip == "1";
     if (scene_) placeScene();
   }
-  if (scene_ && scene_->name == name && (!size || scene_->bytes == size)) return;
+  if (scene_ && scene_->name == name && (!size || scene_->bytes == size)) {
+    if (!floor.empty()) applyRoomFloor();
+    return;
+  }
   if (loading_ && loadingName_ == name) return;
-  const LibraryEntry* best = nullptr;
-  for (const LibraryEntry& e : library_)
-    if (e.name == name && (!best || (size && e.size == size && best->size != size) || (best->remote && !e.remote))) best = &e;
+  auto find = [&]() {
+    const LibraryEntry* best = nullptr;
+    for (const LibraryEntry& e : library_)
+      if (e.name == name && (!best || (size && e.size == size && best->size != size) || (best->remote && !e.remote))) best = &e;
+    return best;
+  };
+  const LibraryEntry* best = find();
   if (!best) {
-    message_ = "The room is in " + name + ", which isn't on this headset or the server.";
+    refreshLibrary();  // it may have just been uploaded to the server
+    best = find();
+  }
+  if (!best) {
+    message_ = "Waiting for " + name + " to reach the server...";
     return;
   }
   sceneFromRoom_ = true;
@@ -508,9 +576,9 @@ BodyInput App::bodyFromPose(const PoseMsg& p) const {
   in.leftRot = (place_.rot * p.leftRot).normalized();
   in.rightPos = f.point(p.right);
   in.rightRot = (place_.rot * p.rightRot).normalized();
-  in.floorY = f.point(Vec3(p.head.x, p.floor, p.head.z)).y;
   in.worldScale = place_.scale / p.scale;
   in.eyeHeight = p.height;
+  in.floorY = commonFloorY(in.headPos, in.eyeHeight, in.worldScale, f.point(Vec3(p.head.x, p.floor, p.head.z)).y);
   return in;
 }
 
@@ -596,8 +664,8 @@ void App::updateTogether(float dt) {
     in.leftRot = hands_[0].gripRot;
     in.rightPos = hands_[1].gripPos;
     in.rightRot = hands_[1].gripRot;
-    in.floorY = 0;
     in.eyeHeight = settings_.eyeHeight;
+    in.floorY = commonFloorY(headPos_, in.eyeHeight, 1, 0);
     selfPose_->update(in, dt);
   }
 

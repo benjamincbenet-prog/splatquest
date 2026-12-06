@@ -108,7 +108,7 @@ def main():
 
     threading.Thread(target=reader, daemon=True).start()
     if a.scene:
-        s.sendall(frame(SCENE, f"name={a.scene}\nflip=1\n".encode()))
+        s.sendall(frame(SCENE, f"name={a.scene}\nflip=1\nfloor={a.floor}\n".encode()))
     t0 = time.time()
     while not a.seconds or time.time() - t0 < a.seconds:
         t = time.time() - t0

@@ -64,6 +64,9 @@ def make_handler(splat_dir: Path, relay: Relay, avatar_lib: Path):
 
         def do_PUT(self):
             path = urllib.parse.urlsplit(self.path).path
+            if path.startswith("/splats/"):
+                self.put_scene(urllib.parse.unquote(path[len("/splats/"):]))
+                return
             dest = relay.avatar_path(path[len("/avatars/"):]) if path.startswith("/avatars/") else None
             size = int(self.headers.get("Content-Length") or 0)
             if not dest or not 0 < size <= MAX_AVATAR:
@@ -73,6 +76,34 @@ def make_handler(splat_dir: Path, relay: Relay, avatar_lib: Path):
             tmp = dest.with_suffix(".part")
             tmp.write_bytes(data)
             tmp.replace(dest)
+            self.send_bytes(b"ok", "text/plain")
+
+        def put_scene(self, name: str):
+            """A headset shares a scan it opened in a room: stream it into --dir (never overwrite)."""
+            name = Path(name).name
+            size = int(self.headers.get("Content-Length") or 0)
+            dest = splat_dir / name
+            if not name or name.startswith(".") or Path(name).suffix.lower() not in SPLAT_EXT or size <= 0:
+                self.send_error(400)
+                return
+            if dest.exists():
+                self.send_error(409, "A file with that name is already on the server")
+                return
+            tmp = splat_dir / f".{name}.part"
+            left = size
+            with open(tmp, "wb") as f:
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left:
+                tmp.unlink(missing_ok=True)
+                self.send_error(400, "Upload incomplete")
+                return
+            tmp.replace(dest)
+            print(f"Received scene {name} ({size} bytes)", flush=True)
             self.send_bytes(b"ok", "text/plain")
 
         def do_GET(self):

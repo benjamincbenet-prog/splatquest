@@ -8,6 +8,7 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -175,6 +176,10 @@ class App {
   void handleRoomEvent(const RoomClient::Event& e);
   void applyRoomScene(const std::string& scene);
   void announceScene();
+  void shareSceneFile();
+  float sceneFloor() const;  // floor height in scene coordinates (estimate + correction)
+  void applyRoomFloor();
+  float commonFloorY(const Vec3& head, float personEye, float scale, float fallback) const;
   void refreshRooms();
   void refreshAvatarFiles();
   void discover();
@@ -195,6 +200,14 @@ class App {
   std::unique_ptr<AvatarPose> selfPose_;
   std::vector<RoomInfo> rooms_;
   bool sceneFromRoom_ = false;  // the scene being loaded came from the room (don't announce it back)
+  LibraryEntry loadingEntry_, sceneEntry_;  // where the loading / current scene comes from
+  std::set<std::string> sceneOnServer_;     // names known to be on the server (or uploaded)
+  bool uploading_ = false;
+  std::atomic<uint64_t> uploadSent_{0};
+  uint64_t uploadTotal_ = 0;
+  bool hasRoomFloor_ = false;
+  float roomFloor_ = 0;          // shared floor, scene coordinates
+  std::string roomFloorScene_;   // the scene name it belongs to
   float poseTimer_ = 0, roomsTimer_ = 0;
   bool discovering_ = false;
   Canvas labels_{int(Renderer::LABEL_W), int(Renderer::LABEL_H)};

@@ -139,7 +139,7 @@ async function plyVertexCount(blob) {
 }
 
 // remote: the scene comes from someone else in the room, so we don't re-share it.
-async function openSource({ name, size, getStream, count, verb = "Reading", remote = false }) {
+async function openSource({ name, size, getStream, count, verb = "Reading", remote = false, file = null }) {
   const token = ++loadToken;
   if (mesh) {
     world.remove(mesh);
@@ -181,7 +181,7 @@ async function openSource({ name, size, getStream, count, verb = "Reading", remo
     ui.stats.textContent = `${n ? `${n.toLocaleString()} splats · ` : ""}${fmtBytes(size)} · ${secs} s`;
     loaded = { name, size };
     placeScene();
-    if (!remote) together.setLocalScene({ name, size, splats: n ?? null, flip: ui.flip.checked }, getStream);
+    if (!remote) together.setLocalScene({ name, size, splats: n ?? null, flip: ui.flip.checked }, getStream, file);
   } catch (err) {
     console.error(err);
     if (token === loadToken) setStatus(`Could not load ${name}: ${err.message ?? err}`, 0, true);
@@ -194,6 +194,7 @@ function openFile(file) {
     size: file.size,
     getStream: async () => file.stream(),
     count: plyVertexCount(file),
+    file,
   });
 }
 

@@ -945,7 +945,7 @@ void App::update(float dt, XrTime) {
   panelTimer_ -= dt;
   if (menuOpen_ && panelTimer_ <= 0) {
     redrawPanel();
-    panelTimer_ = loading_ ? 0.5f : 2.f;
+    panelTimer_ = loading_ || uploading_ ? 0.5f : 2.f;
   }
 }
 
@@ -992,6 +992,42 @@ void App::nudgeFloor(float meters) {
   place_.pos.y -= meters;
   home_.pos.y -= meters;
   settings_.save(hooks_.settingsPath);
+  roomFloor_ = sceneFloor();
+  hasRoomFloor_ = true;
+  roomFloorScene_ = scene_->name;
+  announceScene();  // everyone in the room shares the floor
+}
+
+float App::sceneFloor() const {
+  if (!scene_) return 0;
+  float f = settings_.flip ? scene_->stats.floorFlipped : scene_->stats.floorUp;
+  auto adj = settings_.floorAdjust.find(scene_->name);
+  return f + (adj == settings_.floorAdjust.end() ? 0.f : adj->second);
+}
+
+// The room's shared floor arrived (or our scene finished loading): adopt it as this scene's
+// floor correction, and in walk mode put it on our real floor.
+void App::applyRoomFloor() {
+  if (!scene_ || roomFloorScene_ != scene_->name) return;
+  float estimate = settings_.flip ? scene_->stats.floorFlipped : scene_->stats.floorUp;
+  settings_.floorAdjust[scene_->name] = std::clamp(roomFloor_ - estimate, -5.f, 5.f);
+  settings_.save(hooks_.settingsPath);
+  LOGI("Room floor %.3f for %s (correction %+.3f)", roomFloor_, scene_->name.c_str(), roomFloor_ - estimate);
+  if (settings_.walk) {
+    float y = Mat4::trs(place_.pos, place_.rot, place_.scale).point(Vec3(0, roomFloor_, 0)).y;
+    place_.pos.y -= y;
+    home_.pos.y -= y;
+  }
+}
+
+// Where someone's feet go: the scene's floor (shared in the room), as long as that's a
+// plausible distance below their head; otherwise (flying, or no scene) their own floor.
+float App::commonFloorY(const Vec3& head, float personEye, float scale, float fallback) const {
+  if (!scene_) return fallback;
+  float y = Mat4::trs(place_.pos, place_.rot, place_.scale).point(Vec3(head.x, sceneFloor(), head.z)).y;
+  float drop = head.y - y;
+  if (drop < 0.35f * personEye * scale || drop > 1.6f * personEye * scale) return fallback;
+  return y;
 }
 
 void App::pickFloor() {
@@ -1113,6 +1149,7 @@ void App::startLoad(const LibraryEntry& e) {
   progress_.bytesTotal = e.size;
   loading_ = true;
   loadingName_ = e.name;
+  loadingEntry_ = e;
   loadError_.clear();
   loadStart_ = now();
   size_t cap = renderer_.maxSplats();
@@ -1157,6 +1194,8 @@ void App::checkLoad() {
     placeScene();
     message_.clear();
     menuOpen_ = false;
+    sceneEntry_ = loadingEntry_;
+    if (hasRoomFloor_ && roomFloorScene_ == scene_->name) applyRoomFloor();
     if (!sceneFromRoom_) announceScene();
   }
   sceneFromRoom_ = false;
@@ -1254,6 +1293,11 @@ std::string App::statusLine() const {
     if (t) snprintf(buf, sizeof buf, "Loading %s  %d%%  (%s of %s)", loadingName_.c_str(), int(100.0 * double(r) / double(t)),
                     fmtBytes(r).c_str(), fmtBytes(t).c_str());
     else snprintf(buf, sizeof buf, "Loading %s  %s", loadingName_.c_str(), fmtBytes(r).c_str());
+    return buf;
+  }
+  if (uploading_ && uploadTotal_) {
+    snprintf(buf, sizeof buf, "Sharing %s with the room: %d%%", scene_ ? scene_->name.c_str() : "",
+             int(100.0 * double(uploadSent_) / double(uploadTotal_)));
     return buf;
   }
   if (!message_.empty()) return message_;

@@ -208,9 +208,20 @@ export class RelayTogether {
     this.onSceneOffer?.({ name: s.name, size: Number(s.size) || 0, flip: s.flip !== "0", splats: null });
   }
 
-  setLocalScene(meta, getStream) {
+  // `file`: the local File, if any: when the server doesn't have it, it's uploaded so the
+  // native headsets (which load scenes by name from the server) can open it too.
+  setLocalScene(meta, getStream, file = null) {
     this.localScene = { meta, getStream };
     this.publishScene();
+    if (file) this.shareFile(file).catch((e) => this.onStatus?.({ error: `Couldn't share ${file.name}: ${e.message}` }));
+  }
+
+  async shareFile(file) {
+    const index = await (await fetch(serverUrl("splats/index.json"), { cache: "no-store" })).json();
+    if (index.some((f) => f.name === file.name)) return;
+    const res = await fetch(serverUrl(`splats/${encodeURIComponent(file.name)}`), { method: "PUT", body: file });
+    if (!res.ok && res.status !== 409) throw new Error(`HTTP ${res.status}`);
+    this.publishScene();  // announce again so others retry now that it's there
   }
 
   publishScene() {

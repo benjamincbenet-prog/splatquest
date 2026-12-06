@@ -59,6 +59,8 @@ std::string kvSet(std::string text, const std::string& key, const std::string& v
 // Small HTTP helpers (blocking): GET into memory, PUT a body.
 std::vector<uint8_t> httpGetBytes(const std::string& url, size_t maxBytes);
 void httpPut(const std::string& url, const std::vector<uint8_t>& body);
+// PUT a file, streamed; `sent` counts bytes as they go. Throws on failure (HTTP 409: already there).
+void httpPutFile(const std::string& url, const std::string& path, std::atomic<uint64_t>& sent);
 
 // Finds serve.py on the local network (UDP broadcast); returns "http://ip:port" or "".
 std::string discoverServer(int timeoutMs);

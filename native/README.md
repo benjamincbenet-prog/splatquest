@@ -89,6 +89,13 @@ It also provides:
 - Everyone in a room sees everyone else's avatar and name tag.
 - Opening a scan opens it for everyone. Each person loads it from their own headset or from the
   server, by file name.
+- **Scans the server lacks get uploaded.** If the scan isn't on the server, the person who
+  opened it (headset or web app) uploads it there, then announces it again so everyone
+  else loads it. The server never overwrites an existing file.
+- **One shared floor.** The scan's floor height (the estimate plus any **Set floor** /
+  **Floor height** correction) travels with the scene announcement, and everyone adopts it.
+  In walk mode that puts the same scan floor on each person's real floor, as their headset
+  tracks it. Every avatar's feet stand on it, unless the person is flying far above it.
 - **Voice chat (microphone)** turns your mic on. Voice runs at 16 kHz in 20 ms frames,
   mu-law encoded (16 kB/s while you talk), with a silence gate. It uses the platform's voice
   preset for echo cancellation, and everyone's voice comes from their avatar's head

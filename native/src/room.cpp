@@ -175,6 +175,36 @@ void httpPut(const std::string& url, const std::vector<uint8_t>& body) {
   close(fd);
 }
 
+void httpPutFile(const std::string& url, const std::string& path, std::atomic<uint64_t>& sent) {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) throw std::runtime_error("Can't open " + path);
+  fseeko(f, 0, SEEK_END);
+  long long size = ftello(f);
+  fseeko(f, 0, SEEK_SET);
+  HostPort hp = split(url);
+  int fd = -1;
+  try {
+    fd = connectTo(hp);
+    std::string req = "PUT " + hp.path + " HTTP/1.0\r\nHost: " + hp.host + "\r\nContent-Length: " +
+                      std::to_string(size) + "\r\n\r\n";
+    sendAll(fd, req.data(), req.size());
+    std::vector<uint8_t> buf(1 << 20);
+    for (size_t n; (n = fread(buf.data(), 1, buf.size(), f)) > 0;) {
+      sendAll(fd, buf.data(), n);
+      sent += n;
+    }
+    long long len;
+    int status = readHead(fd, &len);
+    if (status != 200) throw std::runtime_error("Upload failed: HTTP " + std::to_string(status));
+  } catch (...) {
+    fclose(f);
+    if (fd >= 0) close(fd);
+    throw;
+  }
+  fclose(f);
+  close(fd);
+}
+
 std::string discoverServer(int timeoutMs) {
   // adb reverse (USB) first: a server on localhost answers immediately.
   try {
