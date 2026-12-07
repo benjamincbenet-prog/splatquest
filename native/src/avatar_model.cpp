@@ -381,6 +381,20 @@ std::unique_ptr<AvatarModel> AvatarModel::load(const std::vector<uint8_t>& glb, 
     m->headY = m->eyeY;
   }
   m->groundCenter = headP - m->up * (dot(headP, m->up) - lo);
+  // Head region: joints from just below the head bone up, close to the head's axis. Hiding
+  // these (not just the head bone's subtree) also catches hats and hair rigged elsewhere.
+  m->headJoint.assign(m->palette.size(), false);
+  if (m->humanoid) {
+    float height = hi - lo;
+    int neck = m->bones[HB_NECK] >= 0 ? m->bones[HB_NECK] : m->bones[HB_HEAD];
+    float neckH = dot(g[size_t(neck)].translation(), m->up);
+    for (size_t i = 0; i < m->palette.size(); i++) {
+      Vec3 p = g[size_t(m->palette[i].node)].translation();
+      Vec3 d = p - headP;
+      Vec3 side = d - m->up * dot(d, m->up);
+      m->headJoint[i] = dot(p, m->up) > neckH + 0.02f * height && length(side) < 0.18f * height;
+    }
+  }
   if (hi - lo < 1e-4f) throw std::runtime_error("The model is empty");
   return m;
 }
@@ -628,5 +642,11 @@ void AvatarPose::update(const BodyInput& in, float dt) {
 
   applyConstraints();
   for (size_t i = 0; i < joints_.size(); i++) joints_[i] = global_[size_t(m.palette[i].node)] * m.palette[i].inverseBind;
+  if (hideHead_) {
+    // Collapse the whole head region to a point so nothing sits in front of your eyes.
+    Mat4 gone = Mat4::trs(pos(hb[HB_HEAD]), Quat(), 0);
+    for (size_t i = 0; i < joints_.size(); i++)
+      if (m.headJoint[i]) joints_[i] = gone;
+  }
   init_ = true;
 }

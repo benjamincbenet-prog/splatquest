@@ -19,7 +19,7 @@ import time
 import urllib.parse
 
 HELLO, POSE, PROFILE, SCENE, VOICE = 1, 2, 3, 4, 5
-NAMES = {10: "WELCOME", 11: "JOIN", 12: "LEAVE", 13: "PROFILE", 14: "POSE", 15: "SCENE", 16: "VOICE"}
+NAMES = {10: "WELCOME", 11: "JOIN", 12: "LEAVE", 13: "PROFILE", 14: "POSE", 15: "SCENE", 16: "VOICE", 17: "BALL"}
 
 
 def mu_encode(s):
@@ -92,6 +92,14 @@ def main():
                 return
             n, kind = struct.unpack("<IB", h)
             body = f.read(n - 1)
+            if kind == 17:
+                balls = getattr(reader, "balls", 0) + 1
+                reader.balls = balls
+                if balls % 20 == 1:
+                    x, y, z = struct.unpack_from("<3f", body, 8)
+                    flags = struct.unpack_from("<I", body, 4 + 4 + 52)[0]
+                    print(f"ball #{balls} from {struct.unpack_from('<I', body)[0]}: {x:.2f} {y:.2f} {z:.2f} flags {flags}", flush=True)
+                continue
             if kind == 16:
                 voice += 1
                 if voice % 50 == 1:

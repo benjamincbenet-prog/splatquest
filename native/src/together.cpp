@@ -504,6 +504,7 @@ void App::handleRoomEvent(const RoomClient::Event& e) {
       else announceScene();
       labelsDirty_ = true;
       updateVoice();
+      if (ballActive_ && ballMine_) sendBallState();  // bring our ball into the room
       break;
     case RoomClient::JOIN:
       setProfile(peers_[e.id], e.text);
@@ -549,6 +550,9 @@ void App::handleRoomEvent(const RoomClient::Event& e) {
     case RoomClient::VOICE:
       voice_.receive(e.id, e.pose.data(), e.pose.size());
       break;
+    case RoomClient::BALL:
+      receiveBall(e.id, e.pose);
+      break;
     case RoomClient::ERROR_EV:
       message_ = e.text;
       voice_.stop();
@@ -557,7 +561,7 @@ void App::handleRoomEvent(const RoomClient::Event& e) {
       buildRows();
       break;
   }
-  if (e.kind != RoomClient::POSE && e.kind != RoomClient::VOICE) {
+  if (e.kind != RoomClient::POSE && e.kind != RoomClient::VOICE && e.kind != RoomClient::BALL) {
     buildRows();
     panelTimer_ = 0;
   }

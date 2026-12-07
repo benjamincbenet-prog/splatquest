@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "avatar_model.h"
+#include "ball.h"
 #include "panel.h"
 #include "renderer.h"
 #include "room.h"
@@ -36,6 +37,7 @@ struct PlatformHooks {
   std::string openOnStart;             // file path or http URL
   std::string joinOnStart;             // room to join once the server is known
   std::string deviceName;              // default display name
+  bool spawnBall = false;              // testing: spawn the basketball once a scene loads
   std::vector<std::string> overrides;  // "key=value" settings applied after loading the file
   // Pumps platform events; returns false when the app should quit. `block`: nothing to render.
   std::function<bool(bool block)> poll;
@@ -107,6 +109,10 @@ class App {
     bool triggerDown = false, primaryDown = false, secondaryDown = false, menuDown = false, stickClickDown = false;
     bool grabbing = false;
     Vec3 grabPrev;
+    float prevSqueeze = 0;
+    bool squeezeDown = false, squeezeUp = false;
+    bool holdingBall = false;
+    std::deque<std::pair<double, Vec3>> history;  // recent grip positions (scene space), for throws
   };
 
   void initXr();
@@ -190,6 +196,24 @@ class App {
   BodyInput bodyFromPose(const PoseMsg& p) const;
 
   void updateVoice();
+  // Basketball (app_ball.cpp)
+  void spawnBall();
+  void removeBall(bool tell);
+  void updateBall(float dt);
+  void ballDrawables(std::vector<AvatarDraw>& draws);
+  void sendBallState();
+  void receiveBall(uint32_t from, const std::vector<uint8_t>& data);
+  BallSim ball_;
+  bool ballActive_ = false, ballMine_ = false, ballHeldRemote_ = false;
+  int ballHand_ = -1;
+  Vec3 ballGrabOffset_;  // in the holding hand's frame
+  Quat ballGrabRot_;
+  Vec3 ballShown_;       // smoothed display position (scene)
+  float ballSendTimer_ = 0;
+  bool ballSettledSent_ = false;
+  int ballHandle_ = 0;
+  std::unique_ptr<AvatarModel> ballModel_;
+  std::vector<Mat4> ballJoints_ = std::vector<Mat4>(1, Mat4::identity());
   RoomClient roomClient_;
   Voice voice_;
   std::map<uint32_t, Peer> peers_;

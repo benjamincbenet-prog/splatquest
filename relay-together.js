@@ -8,7 +8,7 @@ import * as THREE from "three";
 // space), so people line up whatever each of them did to their own view.
 
 const HELLO = 1, POSE = 2, PROFILE = 3, SCENE = 4, VOICE = 5;
-const WELCOME = 10, JOIN = 11, LEAVE = 12, PEER_PROFILE = 13, PEER_POSE = 14, PEER_SCENE = 15, PEER_VOICE = 16;
+const WELCOME = 10, JOIN = 11, LEAVE = 12, PEER_PROFILE = 13, PEER_POSE = 14, PEER_SCENE = 15, PEER_VOICE = 16, PEER_BALL = 17;
 const POSE_HZ = 20;
 const VOICE_RATE = 16000, VOICE_FRAME = 320;
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -197,6 +197,8 @@ export class RelayTogether {
       this.offerScene(dec.decode(rest));
     } else if (kind === PEER_VOICE) {
       this.playVoice(id, rest);
+    } else if (kind === PEER_BALL && rest.length >= 60) {
+      this.showBall(new DataView(rest.buffer, rest.byteOffset, 60));
     }
   }
 
@@ -252,10 +254,37 @@ export class RelayTogether {
     });
   }
 
+  // ------------------------------------------------------------ the headsets' basketball (shown, not simulated)
+
+  showBall(dv) {
+    const active = dv.getUint32(56, true) & 1;
+    if (!this.ball) {
+      if (!active) return;
+      this.ball = new THREE.Mesh(new THREE.SphereGeometry(0.12, 32, 16),
+        new THREE.MeshStandardMaterial({ color: 0xcd5a1e, roughness: 0.8 }));
+      this.ball.target = new THREE.Vector3();
+      this.world.add(this.ball);
+    }
+    this.ball.visible = !!active;
+    const f = (i) => dv.getFloat32(4 + i * 4, true);
+    this.ball.target.set(f(0), f(1), f(2));
+    this.ball.vel = new THREE.Vector3(f(3), f(4), f(5));
+    this.ball.quaternion.set(f(6), f(7), f(8), f(9));
+    if (!this.ball.shown) {
+      this.ball.position.copy(this.ball.target);
+      this.ball.shown = true;
+    }
+  }
+
   // ------------------------------------------------------------ per frame
 
   update(dt) {
     for (const a of this.avatars.values()) a.update(dt);
+    if (this.ball?.visible) {
+      // Extrapolate between the 20 Hz updates, then ease toward the latest state.
+      this.ball.target.addScaledVector(this.ball.vel, dt);
+      this.ball.position.lerp(this.ball.target, 1 - Math.exp(-20 * dt));
+    }
     if (!this.active) return;
     this.sendTimer -= dt;
     if (this.sendTimer > 0) return;

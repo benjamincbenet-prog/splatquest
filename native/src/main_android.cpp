@@ -107,6 +107,7 @@ void android_main(android_app* app) {
   hooks.settingsPath = std::string(app->activity->internalDataPath) + "/settings.ini";
   hooks.openOnStart = intentExtra(jni, "file");
   hooks.joinOnStart = intentExtra(jni, "room");
+  hooks.spawnBall = !intentExtra(jni, "ball").empty();
   hooks.deviceName = "Quest";
   for (const char* k : {"budget", "resolution", "walk", "flip", "splatScale", "server", "foveation", "refresh", "maxRadius", "autoQuality", "name", "avatar", "eyeHeight", "showBody", "voice"}) {
     std::string v = intentExtra(jni, k);

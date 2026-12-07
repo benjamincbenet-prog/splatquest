@@ -119,8 +119,17 @@ It also provides:
   when you crouch.
 - **VRM helper bones** follow too (`VRMC_node_constraint`: roll, aim and rotation).
 - **Other models** move as one rigid piece, scaled to your height.
-- **Show my body** draws your own avatar with its head hidden.
+- **Show my body** draws your own avatar with its head region (head, hat, hair) hidden.
 - **Eye height** (stand up and press) scales your avatar to you.
+
+**Basketball:** "Basketball" in the menu spawns a size-7 ball in front of you.
+
+- Grab it with either grip and let go to throw it; it leaves with your hand's speed.
+- It bounces off the scan itself. Opaque splats are indexed in a grid as oriented discs or
+  blobs, from their rotation and scale, so walls, furniture and the shared floor all stop it.
+- It rolls, spins and settles.
+- In a room, whoever last touched it runs its physics and sends its state at 20 Hz. The server
+  replays the latest state to people who join later. The web app shows it but can't grab it.
 
 **Occlusion:** avatars and controllers are drawn first and write depth; the splats then
 depth-test against them. Scan geometry in front of someone hides them, and splats behind an

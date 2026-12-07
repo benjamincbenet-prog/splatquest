@@ -18,7 +18,7 @@ namespace {
 
 // Client -> server message types. (Named apart from RoomClient::Kind, the server -> client
 // types, which would otherwise shadow them inside RoomClient's methods.)
-constexpr uint8_t SEND_HELLO = 1, SEND_POSE = 2, SEND_PROFILE = 3, SEND_SCENE = 4, SEND_VOICE = 5;
+constexpr uint8_t SEND_HELLO = 1, SEND_POSE = 2, SEND_PROFILE = 3, SEND_SCENE = 4, SEND_VOICE = 5, SEND_BALL = 6;
 constexpr int DISCOVERY_PORT = 8089;
 
 struct HostPort {
@@ -294,6 +294,8 @@ void RoomClient::sendPose(const std::vector<uint8_t>& pose) {
 void RoomClient::sendProfile(const std::string& profile) { queue(SEND_PROFILE, profile); }
 void RoomClient::sendScene(const std::string& scene) { queue(SEND_SCENE, scene); }
 
+void RoomClient::sendBall(const std::vector<uint8_t>& state) { queue(SEND_BALL, std::string(state.begin(), state.end())); }
+
 void RoomClient::sendVoice(const std::vector<uint8_t>& frame) {
   {
     std::lock_guard<std::mutex> l(mu_);
@@ -387,7 +389,7 @@ void RoomClient::readLoop() {
           uint32_t l = rd32(p + off);
           if (off + 4 + l <= left) e.text.assign(reinterpret_cast<const char*>(p + off + 4), l);
         }
-      } else if (e.kind == POSE || e.kind == VOICE) {
+      } else if (e.kind == POSE || e.kind == VOICE || e.kind == BALL) {
         e.pose.assign(p + 4, p + left);
       } else {
         e.text.assign(reinterpret_cast<const char*>(p + 4), left - 4);

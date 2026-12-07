@@ -14,6 +14,7 @@ Client -> server                         Server -> client
   3 PROFILE  profile                       11 JOIN     u32 id, profile
   4 SCENE    scene                         12 LEAVE    u32 id
   5 VOICE    voice frame (forwarded)       13 PROFILE  u32 id, profile
+  6 BALL     ball state (forwarded, kept)  17 BALL     u32 id, ball state
                                            14 POSE     u32 id, pose bytes
                                            15 SCENE    u32 id, scene
                                            16 VOICE    u32 id, voice frame
@@ -29,8 +30,8 @@ import struct
 import threading
 from pathlib import Path
 
-HELLO, POSE, PROFILE, SCENE, VOICE = 1, 2, 3, 4, 5
-WELCOME, JOIN, LEAVE, PEER_PROFILE, PEER_POSE, PEER_SCENE, PEER_VOICE = 10, 11, 12, 13, 14, 15, 16
+HELLO, POSE, PROFILE, SCENE, VOICE, BALL = 1, 2, 3, 4, 5, 6
+WELCOME, JOIN, LEAVE, PEER_PROFILE, PEER_POSE, PEER_SCENE, PEER_VOICE, PEER_BALL = 10, 11, 12, 13, 14, 15, 16, 17
 MAX_FRAME = 1 << 20
 MAX_AVATAR = 64 << 20
 HASH_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -75,6 +76,7 @@ class Relay:
         self.lock = threading.Lock()
         self.rooms = {}   # name -> {id: Client}
         self.scenes = {}  # name -> (owner id, scene bytes)
+        self.balls = {}   # name -> (sender id, last ball state), replayed to people who join
         self.next_id = 1
         self.avatar_dir = avatar_dir
         avatar_dir.mkdir(parents=True, exist_ok=True)
@@ -170,11 +172,19 @@ class Relay:
                 body += struct.pack("<II", p.id, len(p.profile)) + p.profile
             body += struct.pack("<I", len(scene)) + scene
             c.send(WELCOME, body)
+            with self.lock:
+                ball = self.balls.get(room)
+            if ball:
+                c.send(PEER_BALL, struct.pack("<I", ball[0]) + ball[1])
             self.broadcast(c, JOIN, struct.pack("<I", c.id) + c.profile)
         elif c.room is None:
             return
         elif kind == POSE:
             self.broadcast(c, PEER_POSE, struct.pack("<I", c.id) + payload)
+        elif kind == BALL:
+            with self.lock:
+                self.balls[c.room] = (c.id, payload)
+            self.broadcast(c, PEER_BALL, struct.pack("<I", c.id) + payload)
         elif kind == VOICE:
             self.broadcast(c, PEER_VOICE, struct.pack("<I", c.id) + payload)
         elif kind == PROFILE:
@@ -200,6 +210,7 @@ class Relay:
             if not members:
                 self.rooms.pop(c.room, None)
                 self.scenes.pop(c.room, None)
+                self.balls.pop(c.room, None)
         self.broadcast(c, LEAVE, struct.pack("<I", c.id))
 
     # ------------------------------------------------------------ avatars

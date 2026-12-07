@@ -69,6 +69,7 @@ struct AvatarModel {
   std::vector<Node> nodes;
   std::vector<int> order;  // parents before children
   std::vector<PaletteEntry> palette;
+  std::vector<bool> headJoint;  // palette entries in the head region (hats, hair...), hidden for your own view
   int bones[HB_COUNT];
   bool humanoid = false;
 

@@ -9,7 +9,9 @@ endif()
 
 set(COMMON_SOURCES
   src/app.cpp
+  src/app_ball.cpp
   src/avatar_model.cpp
+  src/ball.cpp
   src/panel.cpp
   src/renderer.cpp
   src/room.cpp

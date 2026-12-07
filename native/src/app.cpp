@@ -25,7 +25,7 @@ constexpr float SNAP_TURN = 3.14159265f / 6;
 
 enum SettingRow {
   ROW_MOVE = -1, ROW_GAIN = -2, ROW_BUDGET = -3, ROW_RES = -4, ROW_FLIP = -5, ROW_SIZE = -6,
-  ROW_RESET = -7, ROW_RESCAN = -8, ROW_STORAGE = -9, ROW_QUIT = -10, ROW_FOV = -11, ROW_HZ = -12, ROW_AUTO = -13, ROW_FLOOR_PICK = -14, ROW_FLOOR = -15, ROW_NONE = -100,
+  ROW_RESET = -7, ROW_RESCAN = -8, ROW_STORAGE = -9, ROW_QUIT = -10, ROW_FOV = -11, ROW_HZ = -12, ROW_AUTO = -13, ROW_FLOOR_PICK = -14, ROW_FLOOR = -15, ROW_BALL = -16, ROW_NONE = -100,
 };
 
 const uint32_t kBudgets[] = {300'000, 500'000, 750'000, 1'000'000, 1'500'000, 2'000'000, 3'000'000};
@@ -736,6 +736,7 @@ void App::frame() {
     std::vector<AvatarDraw> avatarDraws;
     bool hideControllers = false;
     togetherDrawables(prims, avatarDraws, hideControllers);
+    ballDrawables(avatarDraws);
     const float handColor[2][4] = {{0.42f, 0.66f, 1.f, 1.f}, {1.f, 0.54f, 0.4f, 1.f}};
     for (int i = 0; i < 2; i++) {
       const Hand& h = hands_[i];
@@ -873,6 +874,9 @@ void App::syncInput(XrTime t) {
     h.secondary = getBool(aSecondary_, h.path);
     h.menu = getBool(aMenu_, h.path);
     h.triggerDown = h.trigger > 0.6f && !trig;
+    h.squeezeDown = h.squeeze > 0.5f && h.prevSqueeze <= 0.5f;
+    h.squeezeUp = h.squeeze < 0.35f && h.prevSqueeze >= 0.35f;
+    h.prevSqueeze = h.squeeze;
     h.primaryDown = h.primary && !prim;
     h.secondaryDown = h.secondary && !sec;
     h.menuDown = h.menu && !menu;
@@ -903,6 +907,7 @@ void App::syncInput(XrTime t) {
 void App::update(float dt, XrTime) {
   checkLoad();
   updateTogether(dt);
+  updateBall(dt);
   // Auto quality: the cost is dominated by splats that cover a lot of the screen, so while
   // frames are being missed, cap their on-screen radius; give it back when there's headroom.
   qualityTimer_ += dt;
@@ -1086,7 +1091,8 @@ void App::updateLocomotion(float dt) {
   };
 
   // Grips: one drags the scene, two scale (fly) and turn it.
-  bool gl = L.squeeze > 0.5f && L.gripValid, gr = R.squeeze > 0.5f && R.gripValid;
+  // A grip holding the basketball doesn't drag the scene.
+  bool gl = L.squeeze > 0.5f && L.gripValid && !L.holdingBall, gr = R.squeeze > 0.5f && R.gripValid && !R.holdingBall;
   if (gl && gr) {
     if (L.grabbing && R.grabbing) {
       Vec3 m0 = (L.grabPrev + R.grabPrev) * 0.5f, m1 = (L.gripPos + R.gripPos) * 0.5f;
@@ -1110,7 +1116,7 @@ void App::updateLocomotion(float dt) {
     }
   }
   for (Hand* h : {&L, &R}) {
-    h->grabbing = h->squeeze > 0.5f && h->gripValid;
+    h->grabbing = h->squeeze > 0.5f && h->gripValid && !h->holdingBall;
     h->grabPrev = h->gripPos;
   }
   if (gl || gr) return;
@@ -1195,6 +1201,13 @@ void App::checkLoad() {
     message_.clear();
     menuOpen_ = false;
     sceneEntry_ = loadingEntry_;
+    if (ballActive_) {
+      ball_.setScene(scene_, settings_.flip);
+      if (ballMine_) spawnBall();  // new scan: bring the ball back in front of you
+    } else if (hooks_.spawnBall) {
+      hooks_.spawnBall = false;
+      spawnBall();
+    }
     if (hasRoomFloor_ && roomFloorScene_ == scene_->name) applyRoomFloor();
     if (!sceneFromRoom_) announceScene();
   }
@@ -1274,6 +1287,7 @@ void App::buildRows() {
     char fl[32];
     snprintf(fl, sizeof fl, "%+.0f cm (stick left/right)", (adj == settings_.floorAdjust.end() ? 0.f : adj->second) * 100);
     add("Floor height", fl, ROW_FLOOR);
+    add("Basketball (grip to grab, let go to throw)", ballActive_ ? "Remove" : "Spawn", ROW_BALL);
   }
   add("Splat size", std::to_string(int(std::lround(settings_.splatScale * 100))) + "%", ROW_SIZE);
   add("Reset view", "", ROW_RESET);
@@ -1345,7 +1359,20 @@ void App::activateRow(int row) {
     case ROW_FOV: settings_.foveation = cycle(kFoveation, settings_.foveation, dir); applyFoveation(); break;
     case ROW_HZ: cycleRefresh(dir); break;
     case ROW_AUTO: settings_.autoQuality = !settings_.autoQuality; radiusCap_ = settings_.maxRadius; break;
-    case ROW_FLIP: settings_.flip = !settings_.flip; placeScene(); announceScene(); break;
+    case ROW_FLIP:
+      settings_.flip = !settings_.flip;
+      placeScene();
+      announceScene();
+      if (ballActive_) ball_.setScene(scene_, settings_.flip);
+      break;
+    case ROW_BALL:
+      if (ballActive_) {
+        removeBall(true);
+      } else {
+        spawnBall();
+        menuOpen_ = false;
+      }
+      break;
     case ROW_SIZE: settings_.splatScale = cycle(kSizes, settings_.splatScale, dir); break;
     case ROW_RESET: resetView(); menuOpen_ = false; break;
     case ROW_FLOOR_PICK:

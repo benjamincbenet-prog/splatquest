@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "avatar_model.h"
+#include "ball.h"
 #include "log.h"
 #include "renderer.h"
 #include "sorter.h"
@@ -68,6 +69,33 @@ int renderTest(const std::string& file, const std::string& out, uint32_t w, uint
     LOGI("Loaded %zu splats in %.2f s (floor up %.2f, flipped %.2f)", scene->splats.size(), loadS,
          scene->stats.floorUp, scene->stats.floorFlipped);
     r.setScene(scene, 1);
+    if (getenv("SPLATQUEST_BALLTEST")) {
+      // Drop the ball from 1.2 m above the floor at the room's center, then throw it along +X and -Z.
+      BallSim b;
+      auto t0b = std::chrono::steady_clock::now();
+      b.setScene(scene, true);
+      LOGI("Ball grid built in %.0f ms", std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0b).count());
+      float floorY = scene->stats.floorFlipped;
+      Vec3 c = (scene->stats.lo + scene->stats.hi) * 0.5f;
+      c = Vec3(c.x, -c.y, -c.z);
+      for (Vec3 v0 : {Vec3(0, 0, 0), Vec3(6, 1, 0), Vec3(0, 1, -6)}) {
+        b.pos = Vec3(c.x, floorY + 1.2f, c.z);
+        b.vel = v0;
+        b.asleep = false;
+        b.wake();
+        float minY = 1e9f, prevVy = 0;
+        int bounces = 0;
+        for (int i = 0; i < 72 * 6 && !b.asleep; i++) {
+          b.step(1.f / 72, floorY);
+          if (prevVy < -0.5f && b.vel.y > 0.2f) bounces++;
+          prevVy = b.vel.y;
+          minY = std::min(minY, b.pos.y);
+          if (i % 36 == 0) LOGI("  t=%.1f pos %.2f %.2f %.2f vel %.2f %.2f %.2f", i / 72.f, b.pos.x, b.pos.y - floorY, b.pos.z, b.vel.x, b.vel.y, b.vel.z);
+        }
+        LOGI("Throw %.0f,%.0f,%.0f: bounces %d, lowest %.2f above floor, asleep %d at %.2f %.2f %.2f", v0.x, v0.y, v0.z, bounces,
+             minY - floorY, b.asleep, b.pos.x, b.pos.y - floorY, b.pos.z);
+      }
+    }
     Sorter sorter;
     sorter.setScene(scene, 1);
 
