@@ -1,6 +1,7 @@
 #include "avatar_model.h"
 
 #include "accessories.h"
+#include "log.h"
 
 #define CGLTF_IMPLEMENTATION
 #include "../third_party/cgltf/cgltf.h"
@@ -37,20 +38,20 @@ const std::vector<std::vector<const char*>> kBoneNames = {
     {"neck", "cneck"},
     {"head", "chead"},
     {"leftshoulder", "lshoulder", "shoulderl"},
-    {"leftarm", "leftupperarm", "lupperarm", "upperarml"},
+    {"leftarm", "leftupperarm", "lupperarm", "upperarml", "arml"},
     {"leftforearm", "leftlowerarm", "llowerarm", "lowerarml", "forearml"},
     {"lefthand", "lhand", "handl"},
-    {"lefthandmiddle1", "leftmiddleproximal", "lmiddle1", "middle1l"},
+    {"lefthandmiddle1", "leftmiddleproximal", "lmiddle1", "middle1l", "finger2001l"},
     {"rightshoulder", "rshoulder", "shoulderr"},
-    {"rightarm", "rightupperarm", "rupperarm", "upperarmr"},
+    {"rightarm", "rightupperarm", "rupperarm", "upperarmr", "armr"},
     {"rightforearm", "rightlowerarm", "rlowerarm", "lowerarmr", "forearmr"},
     {"righthand", "rhand", "handr"},
-    {"righthandmiddle1", "rightmiddleproximal", "rmiddle1", "middle1r"},
+    {"righthandmiddle1", "rightmiddleproximal", "rmiddle1", "middle1r", "finger2001r"},
     {"leftupleg", "leftupperleg", "lupperleg", "upperlegl", "thighl", "leftthigh"},
-    {"leftleg", "leftlowerleg", "llowerleg", "lowerlegl", "calfl", "leftcalf", "leftknee"},
+    {"leftleg", "leftlowerleg", "llowerleg", "lowerlegl", "calfl", "leftcalf", "leftknee", "shinl"},
     {"leftfoot", "lfoot", "footl"},
     {"rightupleg", "rightupperleg", "rupperleg", "upperlegr", "thighr", "rightthigh"},
-    {"rightleg", "rightlowerleg", "rlowerleg", "lowerlegr", "calfr", "rightcalf", "rightknee"},
+    {"rightleg", "rightlowerleg", "rlowerleg", "lowerlegr", "calfr", "rightcalf", "rightknee", "shinr"},
     {"rightfoot", "rfoot", "footr"},
     {"lefthandindex1", "leftindexproximal", "lindex1", "index1l"},
     {"lefthandpinky1", "leftlittleproximal", "llittle1", "little1l", "pinky1l"},
@@ -160,6 +161,81 @@ float wrapAngle(float a) {
   while (a > 3.14159265f) a -= 6.2831853f;
   while (a < -3.14159265f) a += 6.2831853f;
   return a;
+}
+
+// Some exported files leave a skinned part (typically the eyes) far from the bones that move it,
+// even many body heights away, which would ruin every measurement: the avatar would come out
+// tiny. Parts moved by two or more bones are put back on them (move, turn about the vertical and
+// scale so that the centers match the bones); others are collapsed out of sight.
+void fixStrayMeshes(AvatarModel& m, const std::vector<Mat4>& g, const std::vector<Mat4>& jm) {
+  float lo = 1e30f, hi = -1e30f;
+  for (int b : m.bones)
+    if (b >= 0) {
+      float h = dot(g[size_t(b)].translation(), m.up);
+      lo = std::min(lo, h);
+      hi = std::max(hi, h);
+    }
+  const float reach = hi - lo;  // about feet to head
+  if (!(reach > 0)) return;
+  auto main = [](const AvatarModel::Vertex& v) { return v.joints[std::max_element(v.weights, v.weights + 4) - v.weights]; };
+  auto skin = [&](const AvatarModel::Vertex& v) {
+    Mat4 s;
+    for (int e = 0; e < 16; e++) {
+      s.m[e] = 0;
+      for (int k = 0; k < 4; k++) s.m[e] += jm[v.joints[k]].m[e] * v.weights[k];
+    }
+    return s;
+  };
+  auto bone = [&](uint16_t j) { return g[size_t(m.palette[j].node)].translation(); };
+  std::vector<bool> seen(m.vertices.size(), false);
+  for (const AvatarModel::Prim& pr : m.prims) {
+    std::vector<uint32_t> verts;
+    for (uint32_t i = pr.firstIndex; i < pr.firstIndex + pr.indexCount; i++) {
+      uint32_t v = m.indices[i];
+      if (v < seen.size() && !seen[v]) seen[v] = true, verts.push_back(v);
+    }
+    struct Group { Vec3 sum{0, 0, 0}; size_t n = 0; };
+    std::map<uint16_t, Group> groups;
+    size_t stray = 0;
+    for (uint32_t i : verts) {
+      const AvatarModel::Vertex& v = m.vertices[i];
+      Vec3 p = skin(v).point({v.pos[0], v.pos[1], v.pos[2]});
+      Group& gr = groups[main(v)];
+      gr.sum += p;
+      gr.n++;
+      stray += length(p - bone(main(v))) > 1.5f * reach;
+    }
+    if (stray * 2 <= verts.size()) continue;
+    std::vector<std::pair<size_t, uint16_t>> order;
+    for (auto& [j, gr] : groups) order.push_back({gr.n, j});
+    std::sort(order.rbegin(), order.rend());
+    bool placed = false;
+    Vec3 from, to;
+    Quat turn;
+    float scale = 1;
+    if (order.size() >= 2) {
+      uint16_t a = order[0].second, b = order[1].second;
+      from = groups[a].sum * (1.f / float(groups[a].n));
+      to = bone(a);
+      Vec3 d = groups[b].sum * (1.f / float(groups[b].n)) - from, e = bone(b) - to;
+      scale = length(e) / std::max(1e-9f, length(d));
+      Vec3 df = d - m.up * dot(d, m.up), ef = e - m.up * dot(e, m.up);
+      if (length(df) > 0.5f * length(d) && length(ef) > 0.5f * length(e)) {
+        turn = Quat::axisAngle(m.up, std::atan2(dot(cross(df, ef), m.up), dot(df, ef)));
+        placed = true;
+      }
+    }
+    for (uint32_t i : verts) {
+      AvatarModel::Vertex& v = m.vertices[i];
+      Mat4 s = skin(v), inv = s.inverse();
+      Vec3 p = s.point({v.pos[0], v.pos[1], v.pos[2]});
+      Vec3 q = inv.point(placed ? to + turn.rotate(p - from) * scale : bone(main(v)));
+      Vec3 n = normalize(inv.dir(turn.rotate(s.dir({v.nrm[0], v.nrm[1], v.nrm[2]}))));
+      v.pos[0] = q.x; v.pos[1] = q.y; v.pos[2] = q.z;
+      v.nrm[0] = n.x; v.nrm[1] = n.y; v.nrm[2] = n.z;
+    }
+    LOGI("%s: a part was far from its bones; %s", m.name.c_str(), placed ? "moved it back" : "left it out");
+  }
 }
 
 }  // namespace
@@ -304,13 +380,20 @@ std::unique_ptr<AvatarModel> AvatarModel::load(const std::vector<uint8_t>& glb, 
 
   // Humanoid bones: VRM metadata first, then common bone names.
   readVrmBones(d, m->bones);
-  for (cgltf_size i = 0; i < d->nodes_count; i++) {
-    std::string n = normalizeName(d->nodes[i].name);
-    for (int b = 0; b < HB_COUNT; b++)
-      if (m->bones[b] < 0)
-        for (const char* cand : kBoneNames[b])
-          if (n == cand) m->bones[b] = int(i);
-  }
+  for (bool numbered : {false, true})  // second pass: Sketchfab appends "_<number>" to every bone's name
+    for (cgltf_size i = 0; i < d->nodes_count; i++) {
+      std::string raw = d->nodes[i].name ? d->nodes[i].name : "";
+      if (numbered) {
+        size_t us = raw.find_last_of('_');
+        if (us == std::string::npos || us + 1 == raw.size() || raw.find_first_not_of("0123456789", us + 1) != std::string::npos) continue;
+        raw.resize(us);
+      }
+      std::string n = normalizeName(raw.c_str());
+      for (int b = 0; b < HB_COUNT; b++)
+        if (m->bones[b] < 0)
+          for (const char* cand : kBoneNames[b])
+            if (n == cand) m->bones[b] = int(i);
+    }
   for (int b = 0; b < HB_COUNT; b++)
     if (m->bones[b] >= int(m->nodes.size())) m->bones[b] = -1;
   for (int i : m->order) {
@@ -364,6 +447,7 @@ std::unique_ptr<AvatarModel> AvatarModel::load(const std::vector<uint8_t>& glb, 
   }
   std::vector<Mat4> jm(m->palette.size());
   for (size_t i = 0; i < jm.size(); i++) jm[i] = g[size_t(m->palette[i].node)] * m->palette[i].inverseBind;
+  if (m->humanoid) fixStrayMeshes(*m, g, jm);
   float lo = 1e30f, hi = -1e30f;
   Vec3 cMin(1e30f, 1e30f, 1e30f), cMax(-1e30f, -1e30f, -1e30f);
   size_t step = std::max<size_t>(1, m->vertices.size() / 20000);
@@ -387,6 +471,16 @@ std::unique_ptr<AvatarModel> AvatarModel::load(const std::vector<uint8_t>& glb, 
   if (m->humanoid) {
     m->headY = dot(headP, m->up);
     m->eyeY = m->headY + 0.35f * (hi - m->headY);
+    for (cgltf_size i = 0; i < d->nodes_count; i++) {  // better: the eye bones, if it has them
+      std::string raw = d->nodes[i].name ? d->nodes[i].name : "";
+      size_t us = raw.find_last_not_of("0123456789");
+      if (us != std::string::npos && us + 1 < raw.size() && raw[us] == '_') raw.resize(us);
+      std::string n = normalizeName(raw.c_str());
+      if (n != "lefteye" && n != "eyel" && n != "leye") continue;
+      float y = dot(g[i].translation(), m->up);
+      if (y > m->headY && y < hi) m->eyeY = y;
+      break;
+    }
   } else {
     m->eyeY = lo + 0.93f * (hi - lo);
     m->headY = m->eyeY;

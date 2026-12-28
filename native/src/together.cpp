@@ -177,20 +177,45 @@ void App::checkServer(bool asked) {
   if (checking_) return;
   checking_ = true;
   std::string known = settings_.server;
-  background([this, known, asked]() -> std::function<void()> {
+  std::vector<std::string> others = settings_.servers;
+  background([this, known, others, asked]() -> std::function<void()> {
     std::string found;
-    auto tryKnown = [&] {
+    auto attempt = [&](const std::string& url) {
+      if (!found.empty() || url.empty()) return;
       try {
-        if (!known.empty()) httpGetBytes(known + "/rooms.txt", 1 << 20), found = known;
+        httpGetBytes(url + "/rooms.txt", 1 << 20);
+        found = url;
       } catch (const std::exception& e) {
-        LOGI("Server %s: %s", known.c_str(), e.what());
+        LOGI("Server %s: %s", url.c_str(), e.what());
       }
     };
-    if (!asked) tryKnown();
+    if (!asked) attempt(known);
     if (found.empty()) found = discoverServer(1500);
-    if (found.empty() && asked) tryKnown();
-    return [this, found, asked] {
+    if (asked) attempt(known);
+    // Its other addresses: a VPN such as Tailscale reaches it from networks that a search doesn't.
+    for (const std::string& url : others)
+      if (url != known) attempt(url);
+    std::vector<std::string> addresses;
+    if (!found.empty()) {
+      try {
+        std::vector<uint8_t> body = httpGetBytes(found + "/server.txt", 4096);
+        std::string text(body.begin(), body.end());
+        for (size_t p = 0; p < text.size() && addresses.size() < 6;) {
+          size_t eol = std::min(text.find('\n', p), text.size());
+          std::string url = text.substr(p, eol - p);
+          p = eol + 1;
+          if (url.rfind("http://", 0) == 0 && url.size() < 80 && url.find_first_of(", \r\t") == std::string::npos) addresses.push_back(url);
+        }
+      } catch (const std::exception&) {
+        // an older serve.py
+      }
+    }
+    return [this, found, asked, addresses] {
       checking_ = false;
+      if (!addresses.empty() && addresses != settings_.servers) {
+        settings_.servers = addresses;
+        settings_.save(hooks_.settingsPath);
+      }
       if (!found.empty()) {
         serverFound(found, asked);
       } else {

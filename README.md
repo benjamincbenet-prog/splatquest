@@ -47,7 +47,7 @@ tap **Open splat file…**, pick a .ply/.spz/.splat/.ksplat/.sog, then **Enter V
 python3 -I serve.py --dir ~/Splats
 ```
 
-Then `adb reverse tcp:8080 tcp:8080` and open `http://localhost:8080` on the
+Then `adb reverse tcp:8089 tcp:8089` and open `http://localhost:8089` on the
 Quest; files in `--dir` show up under "On the server".
 
 ## Controls (VR)

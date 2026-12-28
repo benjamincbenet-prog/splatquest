@@ -183,10 +183,12 @@ void httpPutFile(const std::string& url, const std::string& path, std::atomic<ui
 
 std::string discoverServer(int timeoutMs) {
   // adb reverse (USB) first: a server on localhost answers immediately.
-  try {
-    httpGetBytes("http://127.0.0.1:8080/rooms.txt", 1 << 16);
-    return "http://127.0.0.1:8080";
-  } catch (const std::exception&) {
+  for (const char* local : {"http://127.0.0.1:8089", "http://127.0.0.1:8080"}) {
+    try {
+      httpGetBytes(std::string(local) + "/rooms.txt", 1 << 16);
+      return local;
+    } catch (const std::exception&) {
+    }
   }
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) return "";

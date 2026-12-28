@@ -80,7 +80,7 @@ It also provides:
 - **Room relay:** at `/relay`; see `relay.py` for the wire format.
 - **Avatar store:** for models uploaded from headsets, at `/avatars/<hash>`.
 - **LAN discovery:** it answers a UDP broadcast on port 8089, so headsets find it on their
-  own. Over USB, `adb reverse tcp:8080 tcp:8080` also works.
+  own. Over USB, `adb reverse tcp:8089 tcp:8089` also works.
 
 **In VR:**
 
@@ -101,7 +101,7 @@ It also provides:
   preset for echo cancellation, and everyone's voice comes from their avatar's head
   (distance falloff and panning). A green light next to a name tag shows who is talking.
 - **The web app joins the same rooms** when it's opened from the laptop server
-  (`http://localhost:8080` over `adb reverse` on a Quest, or any browser on the LAN). It
+  (`http://localhost:8089` over `adb reverse` on a Quest, or any browser on the LAN). It
   connects over WebSocket (`/relay-ws`) and shares poses, scenes and voice with the native
   clients. Opened from GitHub Pages it keeps its own peer-to-peer rooms.
 - Poses go out at 20 Hz in scene coordinates, so people line up in the scan however each of
@@ -163,7 +163,7 @@ python3 -I tools/room_bot.py --room test --avatar Soldier.glb --scene Room.ply -
 
 Files can also come from the PC:
 
-- Set `server=http://<pc>:8080` in the settings file, or run `splatquest --server http://<pc>:8080` on the Frame.
+- Set `server=http://<pc>:8089` in the settings file, or run `splatquest --server http://<pc>:8089` on the Frame.
 - `serve.py` files then show up as `[PC] …`.
 
 On the Quest, reading Download needs **All files access**. Use either:
@@ -216,7 +216,7 @@ folder, on the headset (e.g. `/sdcard/Splats/accessories`) or on the server.
 - Everyone in the room with this version sees what you wear, up to 8 items each.
 - Draco and meshopt compressed files aren't supported.
 
-To add models from a PC browser, open `http://localhost:8080/upload.html` while `serve.py` runs.
+To add models from a PC browser, open `http://localhost:8089/upload.html` while `serve.py` runs.
 
 ## Without the server
 

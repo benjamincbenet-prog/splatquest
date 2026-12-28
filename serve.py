@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Serve SplatQuest plus a folder of splat files.
 
-  serve.py [--dir ~/Splats] [--port 8080]
+  serve.py [--dir ~/Splats] [--port 8089]
 
 This is also the laptop server for the native clients: put scans in --dir and avatar models
 (.glb / .vrm) in --dir/avatars and things to wear in --dir/accessories (or add them in a
@@ -11,8 +11,8 @@ The app is at /, files in --dir are listed at /splats/index.json and served
 under /splats/. Native clients (Quest APK, Steam Frame) also use it for shared
 rooms (/relay, /rooms.txt) and avatar models (/avatars/<hash>); see relay.py.
 
-Quest Browser only allows WebXR on https or localhost, so from the headset use `adb reverse tcp:8080 tcp:8080` and open
-http://localhost:8080.
+Quest Browser only allows WebXR on https or localhost, so from the headset use `adb reverse tcp:8089 tcp:8089` and open
+http://localhost:8089.
 """
 import argparse
 import http.server
@@ -174,6 +174,11 @@ def make_handler(splat_dir: Path, relay: Relay, libs: dict):
                 relay.serve_websocket(self.rfile, self.wfile)
                 self.close_connection = True
                 return
+            if path == "/server.txt":
+                # Every address we have, so a headset can find us again from another network.
+                port = self.server.server_address[1]
+                self.send_bytes("".join(f"http://{ip}:{port}\n" for ip in lan_addresses()).encode(), "text/plain; charset=utf-8")
+                return
             if path == "/rooms.txt":
                 self.send_bytes(relay.rooms_text().encode(), "text/plain; charset=utf-8")
                 return
@@ -231,15 +236,15 @@ def drop_dead_peers(sock):
 
 
 def lan_addresses():
-    """Best-effort list of this machine's LAN IPv4 addresses."""
+    """Best-effort list of this machine's LAN (and Tailscale) IPv4 addresses."""
     ips = set()
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("192.0.2.1", 9))  # no packet is sent; picks the default route's address
-        ips.add(s.getsockname()[0])
-        s.close()
-    except OSError:
-        pass
+    for target in ("192.0.2.1", "100.100.100.100"):  # default route, Tailscale
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((target, 9))  # no packet is sent; picks the address that would be used
+                ips.add(s.getsockname()[0])
+        except OSError:
+            pass
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ips.add(info[4][0])
@@ -266,7 +271,7 @@ def answer_discovery(port: int):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=os.path.expanduser("~/Splats"))
-    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--port", type=int, default=8089)
     ap.add_argument("--bind", default="0.0.0.0")
     a = ap.parse_args()
     splat_dir = Path(a.dir).expanduser().resolve()
@@ -275,7 +280,10 @@ def main():
     libs = {kind: splat_dir / kind for kind in ("avatars", "accessories")}
     for folder in libs.values():
         folder.mkdir(exist_ok=True)
-    srv = http.server.ThreadingHTTPServer((a.bind, a.port), make_handler(splat_dir, relay, libs))
+    try:
+        srv = http.server.ThreadingHTTPServer((a.bind, a.port), make_handler(splat_dir, relay, libs))
+    except OSError as e:
+        sys.exit(f"Can't use port {a.port}: {e.strerror}. Is the server already running? Otherwise pick another with --port.")
     srv.daemon_threads = True
     threading.Thread(target=answer_discovery, args=(a.port,), daemon=True).start()
     print(f"SplatQuest server on port {a.port}", flush=True)

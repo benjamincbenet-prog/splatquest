@@ -139,6 +139,14 @@ void Settings::set(const std::string& k, const std::string& v) {
   else if (k == "flip") flip = v == "1";
   else if (k == "splatScale") splatScale = std::clamp(float(atof(v.c_str())), 0.5f, 2.f);
   else if (k == "server") server = v;
+  else if (k == "servers") {
+    servers.clear();
+    for (size_t p = 0; p < v.size() && servers.size() < 6;) {
+      size_t end = std::min(v.find(',', p), v.size());
+      if (end > p) servers.push_back(v.substr(p, end - p));
+      p = end + 1;
+    }
+  }
   else if (k == "name") name = v.substr(0, 40);
   else if (k == "color") color = std::clamp(atoi(v.c_str()), 0, 7);
   else if (k == "avatar") avatar = v;
@@ -169,6 +177,11 @@ void Settings::save(const std::string& path) const {
     << "\nserver=" << server << "\nfoveation=" << foveation << "\nrefresh=" << refresh
     << "\nautoQuality=" << (autoQuality ? 1 : 0) << "\nname=" << name << "\ncolor=" << color
     << "\navatar=" << avatar << "\nshowBody=" << (showBody ? 1 : 0) << "\nvoice=" << (voice ? 1 : 0) << "\neyeHeight=" << eyeHeight << "\n";
+  if (!servers.empty()) {
+    f << "servers=";
+    for (size_t i = 0; i < servers.size(); i++) f << (i ? "," : "") << servers[i];
+    f << "\n";
+  }
   for (const WearItem& w : wear) f << "wear=" << wearFit(w) << "," << w.location << "\n";
   for (auto& [name, adj] : floorAdjust)
     if (name.find('=') == std::string::npos && name.find('\n') == std::string::npos) f << "floor:" << name << "=" << adj << "\n";
@@ -1265,7 +1278,7 @@ void App::refreshLibrary(std::function<void()> then) {
     closedir(d);
   }
   std::sort(library_.begin(), library_.end(), [](const LibraryEntry& a, const LibraryEntry& b) { return a.name < b.name; });
-  library_.insert(library_.end(), remote.begin(), remote.end());
+  library_.insert(library_.begin(), remote.begin(), remote.end());  // the server's first
   if (!online()) return;
   std::string server = settings_.server;
   background([this, server, then]() -> std::function<void()> {
@@ -1273,7 +1286,9 @@ void App::refreshLibrary(std::function<void()> then) {
     return [this, server, files, then] {
       if (!online() || settings_.server != server) return;
       library_.erase(std::remove_if(library_.begin(), library_.end(), [](const LibraryEntry& e) { return e.remote; }), library_.end());
-      for (auto& [name, size] : files) library_.push_back({name, server + "/splats/" + name, size, true});
+      std::vector<LibraryEntry> remote;
+      for (auto& [name, size] : files) remote.push_back({name, server + "/splats/" + name, size, true});
+      library_.insert(library_.begin(), remote.begin(), remote.end());
       buildRows();
       panelTimer_ = 0;
       if (then) then();

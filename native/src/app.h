@@ -60,7 +60,8 @@ struct Settings {
   int refresh = 72;    // Hz, where the runtime lets us choose
   float maxRadius = 512;  // on-screen splat radius cap, pixels (the upper bound when autoQuality is on)
   bool autoQuality = true;  // lower the cap while frames are being missed
-  std::string server;  // e.g. http://192.168.1.10:8080 (serve.py)
+  std::string server;  // e.g. http://192.168.1.10:8089 (serve.py)
+  std::vector<std::string> servers;  // every address it said it has
   // Together
   std::string name;    // shown to others; defaults to the device name
   int color = 0;       // index into the avatar colors

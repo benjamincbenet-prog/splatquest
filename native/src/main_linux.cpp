@@ -1,6 +1,6 @@
 // Linux entry point (Steam Frame: arm64, Steam Linux Runtime 3.0 "sniper").
 //
-//   splatquest [file.ply | http://pc:8080/splats/file.ply] [--server http://pc:8080] [--room code] [--ball] [--mirror]
+//   splatquest [file.ply | http://pc:8089/splats/file.ply] [--server http://pc:8089] [--room code] [--ball] [--mirror]
 //   splatquest --render-test file.ply out.ppm [width height]   (no headset; checks the renderer)
 #include <arpa/inet.h>
 #include <limits.h>

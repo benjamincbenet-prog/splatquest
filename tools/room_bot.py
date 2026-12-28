@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Test peer for native SplatQuest rooms: joins a room on serve.py and walks in a circle.
 
-  room_bot.py --server http://localhost:8080 --room test [--name Bot] [--avatar model.glb]
+  room_bot.py --server http://localhost:8089 --room test [--name Bot] [--avatar model.glb]
               [--radius 1.2] [--seconds 0 (forever)]
 
 Poses are 104 bytes: u32 version (1), head/left/right as 7 floats each (x y z, quaternion
@@ -50,7 +50,7 @@ def yaw_quat(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--server", default="http://localhost:8080")
+    ap.add_argument("--server", default="http://localhost:8089")
     ap.add_argument("--room", default="test")
     ap.add_argument("--name", default="Bot")
     ap.add_argument("--color", default="#ff8a65")
