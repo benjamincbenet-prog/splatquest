@@ -108,8 +108,9 @@ void android_main(android_app* app) {
   hooks.openOnStart = intentExtra(jni, "file");
   hooks.joinOnStart = intentExtra(jni, "room");
   hooks.spawnBall = !intentExtra(jni, "ball").empty();
+  hooks.spawnMirror = !intentExtra(jni, "mirror").empty();
   hooks.deviceName = "Quest";
-  for (const char* k : {"budget", "resolution", "walk", "flip", "splatScale", "server", "foveation", "refresh", "maxRadius", "autoQuality", "name", "avatar", "eyeHeight", "showBody", "voice"}) {
+  for (const char* k : {"budget", "resolution", "walk", "flip", "splatScale", "server", "foveation", "refresh", "maxRadius", "autoQuality", "name", "avatar", "eyeHeight", "showBody", "voice", "wear"}) {
     std::string v = intentExtra(jni, k);
     if (!v.empty()) hooks.overrides.push_back(std::string(k) + "=" + v);
   }

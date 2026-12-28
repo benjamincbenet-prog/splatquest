@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "accessories.h"
 #include "avatar_model.h"
 #include "ball.h"
 #include "panel.h"
@@ -37,6 +38,7 @@ struct PlatformHooks {
   std::string openOnStart;             // file path or http URL
   std::string joinOnStart;             // room to join once the server is known
   std::string deviceName;              // default display name
+  bool spawnMirror = false;            // testing: place the mirror at start
   bool spawnBall = false;              // testing: spawn the basketball once a scene loads
   std::vector<std::string> overrides;  // "key=value" settings applied after loading the file
   // Pumps platform events; returns false when the app should quit. `block`: nothing to render.
@@ -64,6 +66,7 @@ struct Settings {
   int color = 0;       // index into the avatar colors
   std::string avatar;  // .glb / .vrm path, empty = simple avatar
   bool showBody = true;
+  std::vector<WearItem> wear;  // accessories
   bool voice = false;  // microphone on in rooms
   float eyeHeight = 1.6f;  // standing eye height, meters (scales your avatar)
   std::map<std::string, float> floorAdjust;  // per scene name: floor correction, scene units (up)
@@ -76,6 +79,7 @@ struct Settings {
 enum TogetherRow {
   ROW_T_DISCOVER = -20, ROW_T_CREATE = -21, ROW_T_LEAVE = -22, ROW_T_AVATAR = -23, ROW_T_BODY = -24,
   ROW_T_HEIGHT = -25, ROW_T_COLOR = -26, ROW_T_VOICE = -27, ROW_T_NONE = -100, ROW_T_ROOM0 = -1000,
+  ROW_A0 = -2000,  // and below: accessories (app_mirror.cpp)
 };
 
 struct LibraryEntry {
@@ -111,7 +115,7 @@ class App {
     Vec3 grabPrev;
     float prevSqueeze = 0;
     bool squeezeDown = false, squeezeUp = false;
-    bool holdingBall = false;
+    bool holdingBall = false, holdingMirror = false;
     std::deque<std::pair<double, Vec3>> history;  // recent grip positions (scene space), for throws
   };
 
@@ -131,7 +135,7 @@ class App {
   void resetView();
   void startLoad(const LibraryEntry& e);
   void checkLoad();
-  void refreshLibrary();
+  void refreshLibrary(std::function<void()> then = {});  // `then`: once the server's list is in
   void openMenu();
   void buildRows();
   void redrawPanel();
@@ -157,6 +161,7 @@ class App {
     bool hasPose = false;
     std::unique_ptr<AvatarPose> pose;
     std::string poseFor;  // avatar hash `pose` was made for
+    std::vector<WearItem> wear;
     int labelRow = -1;
     float labelW = 0;  // label width in pixels
   };
@@ -180,22 +185,53 @@ class App {
   void joinRoom(const std::string& room);
   void leaveRoom();
   void handleRoomEvent(const RoomClient::Event& e);
-  void applyRoomScene(const std::string& scene);
+  void applyRoomScene(const std::string& scene, bool refreshed = false);
   void announceScene();
   void shareSceneFile();
   float sceneFloor() const;  // floor height in scene coordinates (estimate + correction)
   void applyRoomFloor();
   float commonFloorY(const Vec3& head, float personEye, float scale, float fallback) const;
   void refreshRooms();
-  void refreshAvatarFiles();
-  void discover();
-  void loadSelfAvatar();
+  void refreshModelFiles();  // avatars and accessories, here and on the server
+  void loadSelfAvatar(bool quiet = false);
+  // Fetches, parses, uploads and caches a model in the background, then calls done(hash, note).
+  void loadModel(const std::string& location, std::function<void(const std::string&, const std::string&)> done);
+  static std::string displayName(const std::string& location);
+
+  // The laptop server (serve.py) is optional: everything local works without it, and we keep
+  // looking for it quietly.
+  enum class Server { Unknown, Online, Offline };
+  bool online() const { return serverState_ == Server::Online; }
+  void checkServer(bool asked);
+  void serverFound(const std::string& url, bool asked);
+  void serverLost(const std::string& why);
+  void scheduleRetry();
   void ensureAvatar(const std::string& hash);
   void redrawLabels();
   Mat4 placeFrame() const;
   BodyInput bodyFromPose(const PoseMsg& p) const;
+  BodyInput selfBody() const;
 
   void updateVoice();
+  // Mirror and accessories (app_mirror.cpp)
+  void spawnMirror();
+  void updateMirror();
+  bool mirrorDrawable(MirrorDraw& out, std::vector<Prim>& prims) const;
+  void wearDrawables(const std::vector<WearItem>& items, const AvatarPose* pose, const BodyInput& in, bool self,
+                     std::vector<AvatarDraw>& draws);
+  void loadWorn();
+  void loadWornItem(const std::string& location, bool quiet);
+  std::vector<std::string> accessoryList() const;
+  void addAccessoryRows(const std::function<void(const std::string&, const std::string&, int, bool)>& add);
+  bool activateAccessoryRow(int action, int dir, bool stick);
+  bool mirrorActive_ = false;
+  int mirrorHand_ = -1;
+  Vec3 mirrorPos_, mirrorGrabOffset_;  // center, scene space; offset in the hand's yaw frame
+  Quat mirrorRot_;
+  float mirrorScale_ = 1, mirrorGrabYaw_ = 0;  // scene units per meter at spawn
+  std::deque<std::vector<Mat4>> wearJoints_;   // this frame's accessory matrices
+  std::vector<std::string> accessoryFiles_, accessoryRows_;
+
   // Basketball (app_ball.cpp)
   void spawnBall();
   void removeBall(bool tell);
@@ -233,7 +269,11 @@ class App {
   float roomFloor_ = 0;          // shared floor, scene coordinates
   std::string roomFloorScene_;   // the scene name it belongs to
   float poseTimer_ = 0, roomsTimer_ = 0;
-  bool discovering_ = false;
+  Server serverState_ = Server::Unknown;
+  bool checking_ = false;                  // a server check is running
+  double retryAt_ = 0;                     // when to look for the server again (now() seconds)
+  float retryDelay_ = 0;                   // grows with every failure
+  std::string wantedRoom_;                 // the room we want to be in (rejoined after a dropout)
   Canvas labels_{int(Renderer::LABEL_W), int(Renderer::LABEL_H)};
   bool labelsDirty_ = true;
   std::thread worker_;

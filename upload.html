@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SplatQuest: add avatars and accessories</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  html, body { overflow: auto; }
+  main { max-width: 640px; margin: 0 auto; padding: 24px 16px; }
+  .drop { border: 2px dashed var(--line); border-radius: 14px; padding: 18px; margin-top: 18px; }
+  .drop.over { border-color: var(--accent); }
+  .drop ul { list-style: none; margin: 12px 0 0; padding: 0; }
+  .drop li { padding: 4px 0; font-size: 15px; overflow-wrap: anywhere; }
+  .drop small { color: var(--muted); }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Add avatars and accessories</h1>
+  <p class="sub">Drop .glb or .vrm files here. They show up in the headset menu under Together
+    (avatars) and Accessories; choose Rescan files if the menu is already open.</p>
+  <section class="drop" data-kind="accessories">
+    <h2>Accessories: hats, glasses, backpacks, things to hold</h2>
+    <label class="file-btn"><input type="file" accept=".glb,.vrm" multiple><span>Choose accessory files…</span></label>
+    <ul></ul>
+  </section>
+  <section class="drop" data-kind="avatars">
+    <h2>Avatars</h2>
+    <label class="file-btn"><input type="file" accept=".glb,.vrm" multiple><span>Choose avatar files…</span></label>
+    <ul></ul>
+  </section>
+  <p id="msg" class="sub" role="status"></p>
+</main>
+<script type="module">
+const msg = document.getElementById("msg");
+const say = (text, err = false) => { msg.textContent = text; msg.classList.toggle("err", err); };
+
+async function refresh(box) {
+  const res = await fetch(`${box.dataset.kind}/index.txt`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const rows = (await res.text()).split("\n").filter(Boolean).map((l) => l.split("\t"));
+  box.querySelector("ul").replaceChildren(...rows.map(([name, size]) => {
+    const li = document.createElement("li"), small = document.createElement("small");
+    small.textContent = ` ${(size / 1048576).toFixed(1)} MB`;
+    li.append(name, small);
+    return li;
+  }));
+}
+
+async function upload(box, files) {
+  const failed = [];
+  let done = 0;
+  for (const f of files) {
+    say(`Uploading ${f.name}…`);
+    try {
+      const res = await fetch(`${box.dataset.kind}/lib/${encodeURIComponent(f.name)}`, { method: "PUT", body: f });
+      if (!res.ok) throw new Error((await res.text()).trim() || `HTTP ${res.status}`);
+      done++;
+    } catch (e) {
+      failed.push(`${f.name}: ${e.message}`);
+    }
+  }
+  await refresh(box).catch(() => {});
+  say(failed.length ? failed.join(" · ") : `Added ${done} file${done === 1 ? "" : "s"}.`, failed.length > 0);
+}
+
+for (const box of document.querySelectorAll(".drop")) {
+  const input = box.querySelector("input");
+  input.onchange = async () => { await upload(box, [...input.files]); input.value = ""; };
+  box.ondragover = (e) => { e.preventDefault(); box.classList.add("over"); };
+  box.ondragleave = () => box.classList.remove("over");
+  box.ondrop = (e) => { e.preventDefault(); box.classList.remove("over"); upload(box, [...e.dataTransfer.files]); };
+  refresh(box).catch(() => say("This page only works when it's opened from serve.py on your PC.", true));
+}
+</script>
+</body>
+</html>

@@ -4,12 +4,15 @@ layout(push_constant) uniform PC {
   mat4 viewProj;
   vec4 color;
   vec4 misc;  // x: joint base, y: textured, z: linear output, w: alpha cutoff
+  vec4 plane;
 } pc;
 layout(location = 0) in vec3 vNrm;
 layout(location = 1) in vec2 vUv;
+layout(location = 2) in float vFront;
 layout(location = 0) out vec4 outColor;
 
 void main() {
+  if (vFront < 0.0) discard;
   vec4 c = pc.color;
   if (pc.misc.y > 0.5) c *= texture(baseColor, vUv);
   if (pc.misc.w > 0.0 && c.a < pc.misc.w) discard;

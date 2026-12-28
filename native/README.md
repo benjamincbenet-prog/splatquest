@@ -201,6 +201,30 @@ adb shell appops set --uid io.github.benjamincbenet.splatquest MANAGE_EXTERNAL_S
 - Two grips rotate it, and in Fly mode also scale it.
 - A/X resets the view.
 
+## Mirror and accessories
+
+**Mirror** (menu) places a mirror in front of you, standing on the scan's floor. Grip it to move
+it. It shows avatars, accessories and the basketball, not the scan: reflecting splats would need
+a second sort and projection per eye. Only you see your mirror.
+
+**Accessories** (menu) lists a few built-in items plus every `.glb` / `.vrm` in an `accessories`
+folder, on the headset (e.g. `/sdcard/Splats/accessories`) or on the server.
+
+- Trigger puts an item on or takes it off. Stick left/right changes where it goes: head, face,
+  neck, back or either hand.
+- Worn items get Size, Up / down, Forward / back and Turn rows. The fit is saved.
+- Everyone in the room with this version sees what you wear, up to 8 items each.
+- Draco and meshopt compressed files aren't supported.
+
+To add models from a PC browser, open `http://localhost:8080/upload.html` while `serve.py` runs.
+
+## Without the server
+
+`serve.py` is optional. When it can't be reached the app keeps running with the scans and models
+on the headset, plus a saved copy of any server avatar or accessory you use. It looks for the
+server again in the background while the menu is open, follows it to a new address, and rejoins
+the room you were in. `splatquest --net-test` (Linux build) checks the timeouts.
+
 ## Build
 
 The shaders are checked in as SPIR-V in `src/gen/`. Run `tools/compile_shaders.sh` after

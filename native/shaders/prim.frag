@@ -13,7 +13,8 @@ layout(location = 0) out vec4 outColor;
 
 void main() {
   vec4 c = pc.color;
-  if (pc.misc.x > 0.5) c *= pc.misc.z > 0.5 ? texture(labelTex, vUv) : texture(panelTex, vUv);
+  if (pc.misc.x > 1.5) c.rgb *= mix(1.25, 0.8, vUv.y);  // mirror glass: soft top-down gradient
+  else if (pc.misc.x > 0.5) c *= pc.misc.z > 0.5 ? texture(labelTex, vUv) : texture(panelTex, vUv);
   c.rgb *= vShade;
   if (pc.misc.y > 0.5) c.rgb = pow(c.rgb, vec3(2.2));
   outColor = vec4(c.rgb * c.a, c.a);

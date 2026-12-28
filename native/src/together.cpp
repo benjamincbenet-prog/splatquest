@@ -10,6 +10,7 @@
 
 #include "app.h"
 #include "log.h"
+#include "net.h"
 
 namespace {
 
@@ -74,6 +75,20 @@ std::vector<uint8_t> readFile(const std::string& path, size_t maxBytes) {
   return data;
 }
 
+std::string urlEncode(const std::string& name) {
+  std::string enc;
+  for (unsigned char c : name) {
+    if (isalnum(c) || strchr("-._~", c)) {
+      enc += char(c);
+    } else {
+      char b[4];
+      snprintf(b, sizeof b, "%%%02X", c);
+      enc += b;
+    }
+  }
+  return enc;
+}
+
 std::string hashHex(uint64_t h) {
   char b[17];
   snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(h));
@@ -111,6 +126,7 @@ void App::stopWorker() {
     std::lock_guard<std::mutex> l(workMu_);
     workerQuit_ = true;
   }
+  netShutdown = true;  // don't wait for a slow server
   workCv_.notify_all();
   if (worker_.joinable()) worker_.join();
   roomClient_.leave();
@@ -122,6 +138,7 @@ void App::initTogether() {
     settings_.color = int(uint32_t(now() * 1000) % 8);
     settings_.save(hooks_.settingsPath);
   }
+  netShutdown = false;
   worker_ = std::thread([this] {
     for (;;) {
       std::function<std::function<void()>()> job;
@@ -135,6 +152,9 @@ void App::initTogether() {
       std::function<void()> then;
       try {
         then = job();
+      } catch (const NetError& e) {
+        std::string msg = e.what();
+        then = [this, msg] { serverLost(msg); };
       } catch (const std::exception& e) {
         std::string msg = e.what();
         then = [this, msg] { message_ = msg; };
@@ -143,31 +163,43 @@ void App::initTogether() {
       mainQueue_.push_back(std::move(then));
     }
   });
-  refreshAvatarFiles();
-  if (!settings_.avatar.empty()) loadSelfAvatar();
-  if (settings_.server.empty()) discover();
-  else refreshRooms();
-  if (!hooks_.joinOnStart.empty() && !settings_.server.empty()) joinRoom(hooks_.joinOnStart);
+  refreshModelFiles();
+  if (!settings_.avatar.empty()) loadSelfAvatar(true);
+  loadWorn();
+  wantedRoom_ = hooks_.joinOnStart;
+  checkServer(false);
 }
 
-void App::discover() {
-  if (discovering_) return;
-  discovering_ = true;
-  background([this]() -> std::function<void()> {
-    std::string found = discoverServer(1500);
-    return [this, found] {
-      discovering_ = false;
-      if (found.empty()) {
-        message_ = "No SplatQuest server found on this network (run serve.py on your PC).";
+// ------------------------------------------------------------------ server
+
+// Is the server we know still there, or is there another one on this network?
+void App::checkServer(bool asked) {
+  if (checking_) return;
+  checking_ = true;
+  std::string known = settings_.server;
+  background([this, known, asked]() -> std::function<void()> {
+    std::string found;
+    auto tryKnown = [&] {
+      try {
+        if (!known.empty()) httpGetBytes(known + "/rooms.txt", 1 << 20), found = known;
+      } catch (const std::exception& e) {
+        LOGI("Server %s: %s", known.c_str(), e.what());
+      }
+    };
+    if (!asked) tryKnown();
+    if (found.empty()) found = discoverServer(1500);
+    if (found.empty() && asked) tryKnown();
+    return [this, found, asked] {
+      checking_ = false;
+      if (!found.empty()) {
+        serverFound(found, asked);
       } else {
-        settings_.server = found;
-        settings_.save(hooks_.settingsPath);
-        message_ = "Found server " + found;
-        refreshLibrary();
-        refreshRooms();
-        refreshAvatarFiles();
-        if (!selfAvatarHash_.empty()) loadSelfAvatar();  // upload it there
-        if (!hooks_.joinOnStart.empty()) joinRoom(hooks_.joinOnStart);
+        bool first = serverState_ == Server::Unknown;
+        serverLost("no answer");
+        if (asked || (first && !wantedRoom_.empty()))
+          message_ = "No SplatQuest server found. Run serve.py on a PC on this Wi-Fi; everything on this headset works without it.";
+        else if (first && !settings_.server.empty())
+          message_ = "Your PC server isn't answering, so only what's on this headset is listed. I'll keep looking for it.";
       }
       buildRows();
       panelTimer_ = 0;
@@ -175,8 +207,57 @@ void App::discover() {
   });
 }
 
+void App::serverFound(const std::string& url, bool asked) {
+  bool fresh = !online() || settings_.server != url;
+  if (settings_.server != url) {
+    // Same library at a new address (the PC got another IP): keep our avatar and accessories.
+    auto move = [&](std::string& loc) {
+      if (!settings_.server.empty() && loc.rfind(settings_.server + "/", 0) == 0) loc = url + loc.substr(settings_.server.size());
+    };
+    move(settings_.avatar);
+    for (WearItem& w : settings_.wear) move(w.location);
+    settings_.server = url;
+    settings_.save(hooks_.settingsPath);
+  }
+  serverState_ = Server::Online;
+  if (fresh || asked) {
+    LOGI("Server online: %s", url.c_str());
+    message_ = "Connected to server " + url;
+    avatarFailed_.clear();
+    sceneOnServer_.clear();
+    refreshLibrary();
+    refreshRooms();
+    refreshModelFiles();
+    if (!settings_.avatar.empty()) loadSelfAvatar(true);  // also uploads it there
+    loadWorn();
+  }
+  if (!wantedRoom_.empty() && !roomClient_.active()) joinRoom(wantedRoom_);
+  else retryDelay_ = 0;
+}
+
+// Anything that couldn't reach the server ends up here. Local things carry on.
+void App::serverLost(const std::string& why) {
+  if (roomClient_.active()) return;  // the room's own connection is fine (or will say so itself)
+  if (online()) {
+    LOGI("Server offline: %s", why.c_str());
+    message_ = "Lost the PC server. Everything on this headset still works; I'll reconnect when it's back.";
+  }
+  // Several requests may fail at once; that's one outage.
+  if (serverState_ != Server::Offline || now() >= retryAt_) scheduleRetry();
+  serverState_ = Server::Offline;
+  library_.erase(std::remove_if(library_.begin(), library_.end(), [](const LibraryEntry& e) { return e.remote; }), library_.end());
+  rooms_.clear();
+  buildRows();
+  panelTimer_ = 0;
+}
+
+void App::scheduleRetry() {
+  retryDelay_ = std::clamp(retryDelay_ * 2, 2.f, wantedRoom_.empty() ? 60.f : 10.f);  // sooner if a room is waiting
+  retryAt_ = now() + retryDelay_;
+}
+
 void App::refreshRooms() {
-  if (settings_.server.empty()) return;
+  if (!online()) return;
   std::string server = settings_.server;
   background([this, server]() -> std::function<void()> {
     std::vector<uint8_t> body = httpGetBytes(server + "/rooms.txt", 1 << 20);
@@ -195,6 +276,7 @@ void App::refreshRooms() {
       if (f.size() >= 3 && !f[0].empty()) rooms.push_back({f[0], f[2], f.size() > 3 ? f[3] : "", atoi(f[1].c_str())});
     }
     return [this, rooms] {
+      if (!online()) return;
       rooms_ = rooms;
       buildRows();
       panelTimer_ = 0;
@@ -202,119 +284,188 @@ void App::refreshRooms() {
   });
 }
 
-void App::refreshAvatarFiles() {
-  avatarFiles_.clear();
-  std::vector<std::string> dirs;
-  for (const std::string& d : hooks_.splatDirs) {
-    dirs.push_back(d);
-    dirs.push_back(d + "/avatars");
-    dirs.push_back(d + "/Avatars");
-  }
-  for (const std::string& dir : dirs) {
-    DIR* d = opendir(dir.c_str());
-    if (!d) continue;
-    while (dirent* de = readdir(d)) {
-      std::string n = de->d_name;
-      if (n[0] == '.' || !isAvatarFile(n)) continue;
-      std::string path = dir + "/" + n;
-      if (std::find(avatarFiles_.begin(), avatarFiles_.end(), path) == avatarFiles_.end()) avatarFiles_.push_back(path);
-    }
-    closedir(d);
-  }
-  std::sort(avatarFiles_.begin(), avatarFiles_.end(),
-            [](const std::string& a, const std::string& b) { return baseName(a) < baseName(b); });
-  // Plus the server's avatar library (serve.py: <dir>/avatars).
-  if (settings_.server.empty()) return;
-  std::string server = settings_.server;
-  background([this, server]() -> std::function<void()> {
-    std::vector<uint8_t> body = httpGetBytes(server + "/avatars/index.txt", 1 << 20);
-    std::vector<std::string> urls;
-    std::string text(body.begin(), body.end());
-    for (size_t p = 0; p < text.size();) {
-      size_t eol = text.find('\n', p);
-      if (eol == std::string::npos) eol = text.size();
-      std::string name = text.substr(p, text.find('\t', p) < eol ? text.find('\t', p) - p : eol - p);
-      p = eol + 1;
-      if (name.empty()) continue;
-      std::string enc;
-      for (unsigned char c : name) {
-        if (isalnum(c) || strchr("-._~", c)) {
-          enc += char(c);
-        } else {
-          char b[4];
-          snprintf(b, sizeof b, "%%%02X", c);
-          enc += b;
+void App::refreshModelFiles() {
+  // Accessories live in "accessories" folders; loose .glb files count as avatars.
+  auto scan = [&](std::vector<std::string>& out, const std::vector<std::string>& subs) {
+    out.clear();
+    for (const std::string& root : hooks_.splatDirs)
+      for (const std::string& sub : subs) {
+        DIR* d = opendir((root + sub).c_str());
+        if (!d) continue;
+        while (dirent* de = readdir(d)) {
+          std::string n = de->d_name;
+          if (n[0] == '.' || !isAvatarFile(n)) continue;
+          std::string path = root + sub + "/" + n;
+          if (std::find(out.begin(), out.end(), path) == out.end()) out.push_back(path);
         }
+        closedir(d);
       }
-      urls.push_back(server + "/avatars/lib/" + enc);
-    }
-    return [this, urls] {
-      for (const std::string& u : urls)
-        if (std::find(avatarFiles_.begin(), avatarFiles_.end(), u) == avatarFiles_.end()) avatarFiles_.push_back(u);
-    };
-  });
+    std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) { return baseName(a) < baseName(b); });
+  };
+  scan(avatarFiles_, {"", "/avatars", "/Avatars"});
+  scan(accessoryFiles_, {"/accessories", "/Accessories"});
+  // Plus the server's libraries (serve.py: <dir>/avatars and <dir>/accessories).
+  if (!online()) return;
+  std::string server = settings_.server;
+  for (bool accessories : {false, true})
+    background([this, server, accessories]() -> std::function<void()> {
+      std::string dir = server + (accessories ? "/accessories/" : "/avatars/");
+      std::vector<uint8_t> body;
+      try {
+        body = httpGetBytes(dir + "index.txt", 1 << 20);
+      } catch (const NetError&) {
+        throw;
+      } catch (const std::exception& e) {
+        LOGI("%s: %s", dir.c_str(), e.what());  // an older serve.py has no accessories
+        return {};
+      }
+      std::vector<std::string> urls;
+      std::string text(body.begin(), body.end());
+      for (size_t p = 0; p < text.size();) {
+        size_t eol = std::min(text.find('\n', p), text.size());
+        std::string name = text.substr(p, std::min(text.find('\t', p), eol) - p);
+        p = eol + 1;
+        if (!name.empty()) urls.push_back(dir + "lib/" + urlEncode(name));
+      }
+      return [this, urls, accessories] {
+        std::vector<std::string>& files = accessories ? accessoryFiles_ : avatarFiles_;
+        for (const std::string& u : urls)
+          if (std::find(files.begin(), files.end(), u) == files.end()) files.push_back(u);
+        buildRows();
+        panelTimer_ = 0;
+      };
+    });
 }
 
-// Reads, parses and (if there's a server) uploads our avatar; then it becomes ours.
-void App::loadSelfAvatar() {
-  std::string path = settings_.avatar, server = settings_.server;
-  if (path.empty()) {
-    selfAvatarHash_.clear();
-    selfPose_.reset();
-    if (roomClient_.active()) roomClient_.sendProfile(profileText());
-    return;
+std::string App::displayName(const std::string& location) {
+  if (location.rfind("builtin-", 0) == 0) {
+    std::string n = location.substr(8);
+    std::replace(n.begin(), n.end(), '-', ' ');
+    n[0] = char(toupper(static_cast<unsigned char>(n[0])));
+    return n;
   }
-  background([this, path, server]() -> std::function<void()> {
-    bool remote = path.rfind("http://", 0) == 0;
-    std::vector<uint8_t> bytes = remote ? httpGetBytes(path, MAX_AVATAR_BYTES) : readFile(path, MAX_AVATAR_BYTES);
+  std::string n = baseName(location);
+  if (location.rfind("http://", 0) == 0)
+    for (size_t i = 0; i + 2 < n.size(); i++)
+      if (n[i] == '%') n.replace(i, 3, 1, char(strtol(n.substr(i + 1, 2).c_str(), nullptr, 16)));
+  return n;
+}
+
+void App::loadModel(const std::string& location, std::function<void(const std::string&, const std::string&)> done) {
+  std::string server = online() ? settings_.server : "";
+  std::string cacheDir = hooks_.settingsPath.substr(0, hooks_.settingsPath.find_last_of('/') + 1) + "models";
+  background([this, location, server, cacheDir, done]() -> std::function<void()> {
+    std::vector<uint8_t> bytes;
+    if (location.rfind("http://", 0) == 0) {
+      // Server models are kept here too, so what you wear survives the server being away.
+      size_t slash = location.find('/', 7);
+      std::string key = slash == std::string::npos ? "model" : location.substr(slash + 1);
+      std::replace(key.begin(), key.end(), '/', '_');
+      std::string cached = cacheDir + "/" + key;
+      struct stat st;
+      bool have = stat(cached.c_str(), &st) == 0;
+      if (server.empty()) {
+        if (!have) return {};  // loaded once the server shows up
+        bytes = readFile(cached, MAX_AVATAR_BYTES);
+      } else {
+        try {
+          bytes = httpGetBytes(location, MAX_AVATAR_BYTES);
+          mkdir(cacheDir.c_str(), 0755);
+          std::ofstream f(cached + ".part", std::ios::binary);
+          f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+          f.close();
+          if (f) rename((cached + ".part").c_str(), cached.c_str());
+        } catch (const std::exception&) {
+          if (!have) throw;
+          bytes = readFile(cached, MAX_AVATAR_BYTES);
+        }
+      }
+    } else {
+      bytes = readFile(location, MAX_AVATAR_BYTES);
+    }
     std::string hash = hashHex(fnv1a64(bytes.data(), bytes.size()));
-    std::shared_ptr<AvatarModel> model(AvatarModel::load(bytes, baseName(path)).release());
-    std::string uploadError;
-    if (!server.empty() && !remote) {
+    std::shared_ptr<AvatarModel> model(AvatarModel::load(bytes, baseName(location)).release());
+    std::string note;
+    if (!server.empty()) {
+      // People in the room fetch it by hash.
       try {
         httpPut(server + "/avatars/" + hash, bytes);
       } catch (const std::exception& e) {
-        uploadError = e.what();
+        note = std::string("; couldn't share it: ") + e.what();
       }
     }
-    return [this, hash, model, uploadError, path] {
-      if (settings_.avatar != path) return;  // changed again meanwhile
+    return [this, hash, model, note, done] {
       if (!avatarCache_.count(hash)) {
         CachedAvatar c;
         c.model.reset(new AvatarModel(std::move(*model)));
         c.handle = renderer_.addAvatar(*c.model);
         avatarCache_[hash] = std::move(c);
       }
-      selfAvatarHash_ = hash;
-      selfPose_ = std::make_unique<AvatarPose>(avatarCache_[hash].model.get());
-      selfPose_->setHideHead(true);
-      const AvatarModel& m = *avatarCache_[hash].model;
-      LOGI("My avatar: %s (%s), humanoid %d", m.name.c_str(), hash.c_str(), m.humanoid);
-      message_ = "Avatar " + m.name + (m.humanoid ? " (full body)" : " (not a humanoid rig: moves as one piece)") +
-                 (uploadError.empty() ? "" : "; couldn't share it: " + uploadError);
-      if (roomClient_.active()) roomClient_.sendProfile(profileText());
-      buildRows();
-      panelTimer_ = 0;
+      done(hash, note);
     };
+  });
+}
+
+// Reads, parses and (if there's a server) uploads our avatar; then it becomes ours.
+void App::loadSelfAvatar(bool quiet) {
+  std::string path = settings_.avatar;
+  if (path.empty()) {
+    selfAvatarHash_.clear();
+    selfPose_.reset();
+    if (roomClient_.active()) roomClient_.sendProfile(profileText());
+    return;
+  }
+  loadModel(path, [this, path, quiet](const std::string& hash, const std::string& note) {
+    if (settings_.avatar != path) return;  // changed again meanwhile
+    const AvatarModel& m = *avatarCache_[hash].model;
+    if (hash != selfAvatarHash_ || !selfPose_) {
+      selfAvatarHash_ = hash;
+      selfPose_ = std::make_unique<AvatarPose>(&m);
+      selfPose_->setHideHead(true);
+    }
+    LOGI("My avatar: %s (%s), humanoid %d", m.name.c_str(), hash.c_str(), m.humanoid);
+    if (!quiet) message_ = "Avatar " + displayName(path) + (m.humanoid ? " (full body)" : " (not a humanoid rig: moves as one piece)") + note;
+    if (roomClient_.active()) roomClient_.sendProfile(profileText());
+    buildRows();
+    panelTimer_ = 0;
   });
 }
 
 void App::ensureAvatar(const std::string& hash) {
   if (hash.empty() || avatarCache_.count(hash) || avatarFetching_.count(hash) || avatarFailed_.count(hash)) return;
-  if (settings_.server.empty()) return;
+  if (hash.rfind("builtin-", 0) == 0) {
+    CachedAvatar c;
+    c.model = makeBuiltinAccessory(hash);
+    if (!c.model) {
+      avatarFailed_.insert(hash);  // from a newer version
+      return;
+    }
+    c.handle = renderer_.addAvatar(*c.model);
+    avatarCache_[hash] = std::move(c);
+    return;
+  }
+  if (!online()) return;
   avatarFetching_.insert(hash);
   std::string server = settings_.server;
   background([this, hash, server]() -> std::function<void()> {
     std::shared_ptr<AvatarModel> model;
     std::string err;
+    bool lost = false;
     try {
       std::vector<uint8_t> bytes = httpGetBytes(server + "/avatars/" + hash, MAX_AVATAR_BYTES);
       model.reset(AvatarModel::load(bytes, hash).release());
+    } catch (const NetError& e) {
+      err = e.what();
+      lost = true;
     } catch (const std::exception& e) {
       err = e.what();
     }
-    return [this, hash, model, err] {
+    return [this, hash, model, err, lost] {
       avatarFetching_.erase(hash);
+      if (lost) {
+        serverLost(err);  // not the model's fault: asked for again after reconnecting
+        return;
+      }
       if (!model) {
         avatarFailed_.insert(hash);
         LOGE("Avatar %s: %s", hash.c_str(), err.c_str());
@@ -342,12 +493,17 @@ std::string App::profileText() const {
     p = kvSet(p, "avatar", selfAvatarHash_);
     p = kvSet(p, "avatarName", baseName(settings_.avatar));
   }
+  std::string wear = encodeWear(settings_.wear);
+  if (!wear.empty()) p = kvSet(p, "wear", wear);
   return p;
 }
 
 void App::joinRoom(const std::string& room) {
-  if (settings_.server.empty()) {
-    message_ = "No server: run serve.py on your PC, then Find server.";
+  wantedRoom_ = room;
+  if (!online()) {
+    message_ = "Looking for the server to join " + room + "...";
+    checkServer(false);
+    buildRows();
     return;
   }
   peers_.clear();
@@ -358,6 +514,7 @@ void App::joinRoom(const std::string& room) {
 }
 
 void App::leaveRoom() {
+  wantedRoom_.clear();
   roomClient_.leave();
   voice_.stop();
   peers_.clear();
@@ -398,7 +555,7 @@ void App::announceScene() {
 // Our scan isn't on the server: upload it so everyone in the room can open it, then announce
 // it again so they retry.
 void App::shareSceneFile() {
-  if (!scene_ || settings_.server.empty() || uploading_ || sceneEntry_.remote || sceneEntry_.location.empty()) return;
+  if (!scene_ || !online() || uploading_ || sceneEntry_.remote || sceneEntry_.location.empty()) return;
   if (sceneOnServer_.count(scene_->name)) return;
   for (const LibraryEntry& e : library_)
     if (e.remote && e.name == scene_->name) {
@@ -406,16 +563,7 @@ void App::shareSceneFile() {
       return;
     }
   std::string server = settings_.server, name = scene_->name, path = sceneEntry_.location;
-  std::string enc;
-  for (unsigned char c : name) {
-    if (isalnum(c) || strchr("-._~", c)) {
-      enc += char(c);
-    } else {
-      char b[4];
-      snprintf(b, sizeof b, "%%%02X", c);
-      enc += b;
-    }
-  }
+  std::string enc = urlEncode(name);
   uploading_ = true;
   uploadSent_ = 0;
   uploadTotal_ = scene_->bytes;
@@ -444,7 +592,7 @@ void App::shareSceneFile() {
 
 // Someone opened a scene: open the same file (by name, ideally same size) from this
 // headset or from the server.
-void App::applyRoomScene(const std::string& scene) {
+void App::applyRoomScene(const std::string& scene, bool refreshed) {
   std::string name = kvGet(scene, "name");
   if (name.empty()) return;
   uint64_t size = strtoull(kvGet(scene, "size").c_str(), nullptr, 10);
@@ -472,10 +620,8 @@ void App::applyRoomScene(const std::string& scene) {
   };
   const LibraryEntry* best = find();
   if (!best) {
-    refreshLibrary();  // it may have just been uploaded to the server
-    best = find();
-  }
-  if (!best) {
+    // It may have just been uploaded to the server: look again once.
+    if (!refreshed) refreshLibrary([this, scene] { if (roomClient_.active()) applyRoomScene(scene, true); });
     message_ = "Waiting for " + name + " to reach the server...";
     return;
   }
@@ -494,9 +640,13 @@ void App::handleRoomEvent(const RoomClient::Event& e) {
     p.color = c;
     p.avatarHash = kvGet(profile, "avatar");
     ensureAvatar(p.avatarHash);
+    p.wear = decodeWear(kvGet(profile, "wear"));
+    for (const WearItem& w : p.wear) ensureAvatar(w.hash);
+    if (!p.wear.empty()) LOGI("%s wears: %s", p.name.c_str(), encodeWear(p.wear).c_str());
   };
   switch (e.kind) {
     case RoomClient::WELCOME:
+      retryDelay_ = 0;
       peers_.clear();
       for (auto& [id, prof] : e.peers) setProfile(peers_[id], prof);
       message_ = "In room " + roomClient_.room() + (e.peers.empty() ? " (just you so far)" : "");
@@ -554,7 +704,16 @@ void App::handleRoomEvent(const RoomClient::Event& e) {
       receiveBall(e.id, e.pose);
       break;
     case RoomClient::ERROR_EV:
-      message_ = e.text;
+      if (e.id == 1 && !wantedRoom_.empty()) {
+        // Dropped out: the scan and everything else stays; get back in when the server answers.
+        message_ = "Lost the connection to " + wantedRoom_ + ". Reconnecting...";
+        LOGI("Room %s: %s", wantedRoom_.c_str(), e.text.c_str());
+        serverState_ = Server::Offline;
+        scheduleRetry();
+      } else {
+        message_ = e.text;
+        wantedRoom_.clear();
+      }
       voice_.stop();
       peers_.clear();
       labelsDirty_ = true;
@@ -586,9 +745,27 @@ BodyInput App::bodyFromPose(const PoseMsg& p) const {
   return in;
 }
 
+BodyInput App::selfBody() const {
+  BodyInput in;
+  in.headPos = headPos_;
+  in.headRot = headRot_;
+  in.leftValid = hands_[0].gripValid;
+  in.rightValid = hands_[1].gripValid;
+  in.leftPos = hands_[0].gripPos;
+  in.leftRot = hands_[0].gripRot;
+  in.rightPos = hands_[1].gripPos;
+  in.rightRot = hands_[1].gripRot;
+  in.eyeHeight = settings_.eyeHeight;
+  in.floorY = commonFloorY(headPos_, in.eyeHeight, 1, 0);
+  return in;
+}
+
 void App::updateTogether(float dt) {
   runMainQueue();
   for (const RoomClient::Event& e : roomClient_.poll()) handleRoomEvent(e);
+
+  // Look for the server again now and then, while someone would notice it coming back.
+  if (serverState_ == Server::Offline && !checking_ && (menuOpen_ || !wantedRoom_.empty()) && now() >= retryAt_) checkServer(false);
 
   // Rooms list stays fresh while the menu is open.
   roomsTimer_ -= dt;
@@ -657,21 +834,8 @@ void App::updateTogether(float dt) {
     }
   }
 
-  // Our own body.
-  if (selfPose_ && settings_.showBody && headValid_) {
-    BodyInput in;
-    in.headPos = headPos_;
-    in.headRot = headRot_;
-    in.leftValid = hands_[0].gripValid;
-    in.rightValid = hands_[1].gripValid;
-    in.leftPos = hands_[0].gripPos;
-    in.leftRot = hands_[0].gripRot;
-    in.rightPos = hands_[1].gripPos;
-    in.rightRot = hands_[1].gripRot;
-    in.eyeHeight = settings_.eyeHeight;
-    in.floorY = commonFloorY(headPos_, in.eyeHeight, 1, 0);
-    selfPose_->update(in, dt);
-  }
+  // Our own body (mirrors show it even when "Show my body" is off).
+  if (selfPose_ && (settings_.showBody || mirrorActive_ || !settings_.wear.empty()) && headValid_) selfPose_->update(selfBody(), dt);
 
   if (labelsDirty_) redrawLabels();
 }
@@ -701,12 +865,9 @@ void App::redrawLabels() {
 
 void App::togetherDrawables(std::vector<Prim>& prims, std::vector<AvatarDraw>& draws, bool& hideControllers) {
   hideControllers = false;
-  if (selfPose_ && settings_.showBody && headValid_ && avatarCache_.count(selfAvatarHash_)) {
-    draws.push_back({avatarCache_[selfAvatarHash_].handle, &selfPose_->joints(), {1, 1, 1, 1}});
-    hideControllers = true;
-  }
-  auto cube = [&](Vec3 pos, Quat rot, Vec3 size, uint32_t color) {
+  auto cube = [&](Vec3 pos, Quat rot, Vec3 size, uint32_t color, uint8_t visible = SEE_BOTH) {
     Prim p;
+    p.visible = visible;
     Mat4 s = Mat4::identity();
     s.at(0, 0) = size.x;
     s.at(1, 1) = size.y;
@@ -718,6 +879,35 @@ void App::togetherDrawables(std::vector<Prim>& prims, std::vector<AvatarDraw>& d
     p.color[3] = 1;
     prims.push_back(p);
   };
+  // Simple avatar: head, torso and hands in their color.
+  auto simpleAvatar = [&](const BodyInput& in, uint32_t color, uint8_t visible) {
+    float s = in.worldScale;
+    Quat yaw = Quat::axisAngle({0, 1, 0}, yawOf(in.headRot));
+    cube(in.headPos, in.headRot, Vec3(0.18f, 0.22f, 0.2f) * s, color, visible);
+    cube(in.headPos + in.headRot.rotate(Vec3(0, 0.01f, -0.1f) * s), in.headRot, Vec3(0.15f, 0.06f, 0.02f) * s, 0x202020, visible);
+    float torsoTop = in.headPos.y - 0.22f * s, torsoH = std::max(0.2f * s, (torsoTop - in.floorY) * 0.55f);
+    cube(Vec3(in.headPos.x, torsoTop - torsoH / 2, in.headPos.z), yaw, Vec3(0.34f * s, torsoH, 0.18f * s), color, visible);
+    if (in.leftValid) cube(in.leftPos, in.leftRot, Vec3(0.06f, 0.06f, 0.11f) * s, color, visible);
+    if (in.rightValid) cube(in.rightPos, in.rightRot, Vec3(0.06f, 0.06f, 0.11f) * s, color, visible);
+  };
+
+  // Ourselves: headless body in our own view, the whole avatar in mirrors.
+  if (headValid_) {
+    BodyInput in = selfBody();
+    auto it = avatarCache_.find(selfAvatarHash_);
+    const AvatarPose* pose = selfPose_ && it != avatarCache_.end() ? selfPose_.get() : nullptr;
+    if (pose) {
+      if (settings_.showBody) {
+        draws.push_back({it->second.handle, &pose->joints(), {1, 1, 1, 1}, SEE_DIRECT});
+        hideControllers = true;
+      }
+      if (mirrorActive_) draws.push_back({it->second.handle, &pose->fullJoints(), {1, 1, 1, 1}, SEE_MIRROR});
+    } else if (mirrorActive_) {
+      simpleAvatar(in, kColors[settings_.color & 7], SEE_MIRROR);
+    }
+    wearDrawables(settings_.wear, pose, in, true, draws);
+  }
+
   for (auto& [id, p] : peers_) {
     if (!p.hasPose) continue;
     BodyInput in = bodyFromPose(p.shown);
@@ -726,17 +916,10 @@ void App::togetherDrawables(std::vector<Prim>& prims, std::vector<AvatarDraw>& d
       draws.push_back({avatarCache_[p.avatarHash].handle, &p.pose->joints(), {1, 1, 1, 1}});
       labelPos = p.pose->headTop();
     } else {
-      // Simple avatar: head, torso and hands in their color.
-      float s = in.worldScale;
-      Quat yaw = Quat::axisAngle({0, 1, 0}, yawOf(in.headRot));
-      cube(in.headPos, in.headRot, Vec3(0.18f, 0.22f, 0.2f) * s, p.color);
-      cube(in.headPos + in.headRot.rotate(Vec3(0, 0.01f, -0.1f) * s), in.headRot, Vec3(0.15f, 0.06f, 0.02f) * s, 0x202020);
-      float torsoTop = in.headPos.y - 0.22f * s, torsoH = std::max(0.2f * s, (torsoTop - in.floorY) * 0.55f);
-      cube(Vec3(in.headPos.x, torsoTop - torsoH / 2, in.headPos.z), yaw, Vec3(0.34f * s, torsoH, 0.18f * s), p.color);
-      if (in.leftValid) cube(in.leftPos, in.leftRot, Vec3(0.06f, 0.06f, 0.11f) * s, p.color);
-      if (in.rightValid) cube(in.rightPos, in.rightRot, Vec3(0.06f, 0.06f, 0.11f) * s, p.color);
-      labelPos = in.headPos + Vec3(0, 0.25f * s, 0);
+      simpleAvatar(in, p.color, SEE_BOTH);
+      labelPos = in.headPos + Vec3(0, 0.25f * in.worldScale, 0);
     }
+    wearDrawables(p.wear, p.pose && avatarCache_.count(p.avatarHash) ? p.pose.get() : nullptr, in, false, draws);
     if (p.labelRow >= 0 && headValid_) {
       Prim l;
       l.quad = true;
@@ -769,16 +952,17 @@ void App::togetherDrawables(std::vector<Prim>& prims, std::vector<AvatarDraw>& d
 
 void App::addTogetherRows(const std::function<void(const std::string&, const std::string&, int, bool)>& add) {
   add("Together", "", ROW_T_NONE, true);
-  if (settings_.server.empty()) {
-    add("Find server on this network", discovering_ ? "searching..." : "none", ROW_T_DISCOVER, false);
-  } else if (roomClient_.active()) {
+  if (roomClient_.active()) {
     std::string people = settings_.name + " (you)";
     for (auto& [id, p] : peers_) people += ", " + p.name;
     add("Room " + roomClient_.room(), std::to_string(peers_.size() + 1) + " here", ROW_T_NONE, false);
     add(people, "", ROW_T_NONE, true);
     add("Voice chat (microphone)", !settings_.voice ? "Off" : voice_.talking() ? "On" : "On (no mic)", ROW_T_VOICE, false);
     add("Leave room", "", ROW_T_LEAVE, false);
-  } else {
+  } else if (!wantedRoom_.empty()) {
+    add("Reconnecting to " + wantedRoom_ + "...", "", ROW_T_NONE, false);
+    add("Stop trying", "", ROW_T_LEAVE, false);
+  } else if (online()) {
     for (size_t i = 0; i < rooms_.size(); i++)
       add("Join " + rooms_[i].name + (rooms_[i].people.empty() ? "" : ": " + rooms_[i].people),
           std::to_string(rooms_[i].count) + (rooms_[i].count == 1 ? " person" : " people"), ROW_T_ROOM0 - int(i), false);
@@ -786,16 +970,14 @@ void App::addTogetherRows(const std::function<void(const std::string&, const std
   }
   add("Name", settings_.name, ROW_T_NONE, false);
   add("Color", kColorNames[settings_.color & 7], ROW_T_COLOR, false);
-  std::string av = settings_.avatar.empty() ? "Simple" : baseName(settings_.avatar);
-  for (size_t i = 0; i + 2 < av.size(); i++)
-    if (av[i] == '%') av.replace(i, 3, 1, char(strtol(av.substr(i + 1, 2).c_str(), nullptr, 16)));
+  std::string av = settings_.avatar.empty() ? "Simple" : displayName(settings_.avatar);
   if (settings_.avatar.rfind("http://", 0) == 0) av = "[PC] " + av;
   add("Avatar", av, ROW_T_AVATAR, false);
   if (!settings_.avatar.empty()) add("Show my body", settings_.showBody ? "On" : "Off", ROW_T_BODY, false);
   char h[48];
   snprintf(h, sizeof h, "%.2f m (stand up, press)", settings_.eyeHeight);
   add("Eye height", h, ROW_T_HEIGHT, false);
-  if (!settings_.server.empty()) add("Server", settings_.server, ROW_T_DISCOVER, false);
+  add("PC server (press to search)", online() ? settings_.server : checking_ ? "searching..." : "not found", ROW_T_DISCOVER, false);
 }
 
 bool App::activateTogetherRow(int a, int dir) {
@@ -806,8 +988,7 @@ bool App::activateTogetherRow(int a, int dir) {
   }
   switch (a) {
     case ROW_T_DISCOVER:
-      settings_.server.clear();
-      discover();
+      checkServer(true);
       break;
     case ROW_T_CREATE: {
       uint32_t r = uint32_t(now() * 1e6);
@@ -822,7 +1003,7 @@ bool App::activateTogetherRow(int a, int dir) {
       if (roomClient_.active()) roomClient_.sendProfile(profileText());
       break;
     case ROW_T_AVATAR: {
-      if (avatarFiles_.empty()) refreshAvatarFiles();
+      if (avatarFiles_.empty()) refreshModelFiles();
       std::vector<std::string> opts = {""};
       opts.insert(opts.end(), avatarFiles_.begin(), avatarFiles_.end());
       size_t i = 0;

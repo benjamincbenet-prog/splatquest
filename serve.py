@@ -4,7 +4,8 @@
   serve.py [--dir ~/Splats] [--port 8080]
 
 This is also the laptop server for the native clients: put scans in --dir and avatar models
-(.glb / .vrm) in --dir/avatars; headsets on the network find it by UDP broadcast.
+(.glb / .vrm) in --dir/avatars and things to wear in --dir/accessories (or add them in a
+browser at /upload.html); headsets on the network find it by UDP broadcast.
 
 The app is at /, files in --dir are listed at /splats/index.json and served
 under /splats/. Native clients (Quest APK, Steam Frame) also use it for shared
@@ -43,7 +44,8 @@ def ply_count(path: Path):
     return None
 
 
-def make_handler(splat_dir: Path, relay: Relay, avatar_lib: Path):
+def make_handler(splat_dir: Path, relay: Relay, libs: dict):
+    """libs: {"avatars": folder, "accessories": folder}, the model libraries offered to every client."""
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw):
             super().__init__(*a, directory=str(APP_DIR), **kw)
@@ -62,8 +64,52 @@ def make_handler(splat_dir: Path, relay: Relay, avatar_lib: Path):
             self.end_headers()
             self.wfile.write(body)
 
+        def library(self, path: str):
+            """/avatars/lib/<name> or /accessories/lib/<name> -> (folder, name), else None."""
+            for kind, folder in libs.items():
+                prefix = f"/{kind}/lib/"
+                if path.startswith(prefix):
+                    return folder, Path(urllib.parse.unquote(path[len(prefix):])).name
+            return None
+
+        def send_text(self, status: int, text: str):
+            body = text.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def put_model(self, folder: Path, name: str):
+            """upload.html adds a model to a library (never overwrites)."""
+            size = int(self.headers.get("Content-Length") or 0)
+            if not 0 < size <= MAX_AVATAR:
+                self.close_connection = True
+                self.send_text(413, f"Models can be up to {MAX_AVATAR >> 20} MB")
+                return
+            data = self.rfile.read(size)  # before answering, so the browser sees the answer
+            if len(data) < size:
+                return
+            if not name.isprintable() or name.startswith(".") or Path(name).suffix.lower() not in AVATAR_EXT or data[:4] != b"glTF":
+                self.send_text(400, "Not a .glb or .vrm model")
+                return
+            try:
+                with open(folder / name, "xb") as f:
+                    f.write(data)
+            except FileExistsError:
+                self.send_text(409, "A file with that name is already there")
+                return
+            except OSError as e:
+                self.send_text(500, f"Couldn't save it: {e.strerror}")
+                return
+            print(f"Received {folder.name}/{name} ({size} bytes)", flush=True)
+            self.send_text(200, "ok")
+
         def do_PUT(self):
             path = urllib.parse.urlsplit(self.path).path
+            if lib := self.library(path):
+                self.put_model(*lib)
+                return
             if path.startswith("/splats/"):
                 self.put_scene(urllib.parse.unquote(path[len("/splats/"):]))
                 return
@@ -113,6 +159,7 @@ def make_handler(splat_dir: Path, relay: Relay, avatar_lib: Path):
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.flush()
+                drop_dead_peers(self.connection)
                 relay.serve(self.rfile, self.wfile)
                 self.close_connection = True
                 return
@@ -123,20 +170,21 @@ def make_handler(splat_dir: Path, relay: Relay, avatar_lib: Path):
                 self.send_header("Sec-WebSocket-Accept", ws_accept(self.headers["Sec-WebSocket-Key"]))
                 self.end_headers()
                 self.wfile.flush()
+                drop_dead_peers(self.connection)
                 relay.serve_websocket(self.rfile, self.wfile)
                 self.close_connection = True
                 return
             if path == "/rooms.txt":
                 self.send_bytes(relay.rooms_text().encode(), "text/plain; charset=utf-8")
                 return
-            if path == "/avatars/index.txt":
-                # The avatar library: models dropped into <dir>/avatars, offered to every client.
-                lines = [f"{f.name}\t{f.stat().st_size}" for f in sorted(avatar_lib.iterdir(), key=lambda f: f.name.lower())
+            if path in ("/avatars/index.txt", "/accessories/index.txt"):
+                folder = libs[path.split("/")[1]]
+                lines = [f"{f.name}\t{f.stat().st_size}" for f in sorted(folder.iterdir(), key=lambda f: f.name.lower())
                          if f.is_file() and f.suffix.lower() in AVATAR_EXT]
                 self.send_bytes(("\n".join(lines) + "\n").encode(), "text/plain; charset=utf-8")
                 return
-            if path.startswith("/avatars/lib/"):
-                f = avatar_lib / Path(urllib.parse.unquote(path[len("/avatars/lib/"):])).name
+            if lib := self.library(path):
+                f = lib[0] / lib[1]
                 if not f.is_file() or f.suffix.lower() not in AVATAR_EXT:
                     self.send_error(404)
                     return
@@ -171,6 +219,15 @@ def make_handler(splat_dir: Path, relay: Relay, avatar_lib: Path):
 
     Handler.extensions_map = {**Handler.extensions_map, ".js": "text/javascript"}
     return Handler
+
+
+def drop_dead_peers(sock):
+    """A headset that slept or left Wi-Fi never says goodbye: end its connection within ~15 s so
+    it doesn't linger in the room (or hold up what's sent to the others)."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for opt, value in (("TCP_KEEPIDLE", 6), ("TCP_KEEPINTVL", 3), ("TCP_KEEPCNT", 3), ("TCP_USER_TIMEOUT", 15000)):
+        if hasattr(socket, opt):  # not all of them exist outside Linux
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), value)
 
 
 def lan_addresses():
@@ -215,15 +272,18 @@ def main():
     splat_dir = Path(a.dir).expanduser().resolve()
     splat_dir.mkdir(parents=True, exist_ok=True)
     relay = Relay(splat_dir / ".avatars")
-    avatar_lib = splat_dir / "avatars"
-    avatar_lib.mkdir(exist_ok=True)
-    srv = http.server.ThreadingHTTPServer((a.bind, a.port), make_handler(splat_dir, relay, avatar_lib))
+    libs = {kind: splat_dir / kind for kind in ("avatars", "accessories")}
+    for folder in libs.values():
+        folder.mkdir(exist_ok=True)
+    srv = http.server.ThreadingHTTPServer((a.bind, a.port), make_handler(splat_dir, relay, libs))
     srv.daemon_threads = True
     threading.Thread(target=answer_discovery, args=(a.port,), daemon=True).start()
     print(f"SplatQuest server on port {a.port}", flush=True)
     for ip in lan_addresses():
         print(f"  http://{ip}:{a.port}", flush=True)
-    print(f"  scenes:  {splat_dir}  (.ply .spz .splat)\n  avatars: {avatar_lib}  (.glb .vrm)\n"
+    print(f"  scenes:  {splat_dir}  (.ply .spz .splat)\n  avatars: {libs['avatars']}  (.glb .vrm)\n"
+          f"  accessories: {libs['accessories']}  (.glb .vrm)\n"
+          f"  Add models from a browser: http://localhost:{a.port}/upload.html\n"
           "  Headsets on this network find it automatically (Together > Find server).", flush=True)
     srv.serve_forever()
 

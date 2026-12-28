@@ -3,7 +3,7 @@
 layout(push_constant) uniform PC {
   mat4 mvp;
   vec4 color;
-  vec4 misc;  // x: 1 = quad (textured), 0 = cube; y: 1 = convert output to linear; z: texture
+  vec4 misc;  // x: 0 = cube, 1 = textured quad, 2 = mirror glass, 3 = mirror glass at infinite depth; y: 1 = convert output to linear; z: texture
   vec4 uv;    // quads: u0 v0 u1 v1
 } pc;
 layout(location = 0) out vec2 vUv;
@@ -18,6 +18,7 @@ void main() {
     vUv = mix(pc.uv.xy, pc.uv.zw, vec2(p.x, 1.0 - p.y));
     vShade = 1.0;
     gl_Position = pc.mvp * vec4(p - 0.5, 0.0, 1.0);
+    if (pc.misc.x > 2.5) gl_Position.z = 0.0;  // reversed Z: 0 is the far end
     return;
   }
   int face = gl_VertexIndex / 6;

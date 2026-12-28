@@ -1,5 +1,7 @@
 #include "avatar_model.h"
 
+#include "accessories.h"
+
 #define CGLTF_IMPLEMENTATION
 #include "../third_party/cgltf/cgltf.h"
 #define STB_IMAGE_IMPLEMENTATION
@@ -172,6 +174,12 @@ std::unique_ptr<AvatarModel> AvatarModel::load(const std::vector<uint8_t>& glb, 
   if (cgltf_load_buffers(&opt, d, nullptr) != cgltf_result_success)
     throw std::runtime_error("GLB buffers missing (external .gltf files aren't supported, use .glb)");
 
+  // Uploaded files come from anywhere: refuse ones whose accessors run out of bounds.
+  if (cgltf_validate(d) != cgltf_result_success) throw std::runtime_error("The model file is damaged");
+  for (cgltf_size i = 0; i < d->extensions_required_count; i++)
+    if (strstr(d->extensions_required[i], "draco") || strstr(d->extensions_required[i], "meshopt"))
+      throw std::runtime_error("Compressed GLB files (Draco / meshopt) aren't supported; export without compression");
+
   auto m = std::make_unique<AvatarModel>();
   m->name = name;
   std::fill(std::begin(m->bones), std::end(m->bones), -1);
@@ -270,7 +278,7 @@ std::unique_ptr<AvatarModel> AvatarModel::load(const std::vector<uint8_t>& glb, 
           cgltf_accessor_read_float(wgt, v, vx.weights, 4);
           float sum = vx.weights[0] + vx.weights[1] + vx.weights[2] + vx.weights[3];
           for (int k = 0; k < 4; k++) {
-            vx.joints[k] = uint16_t(base + j[k]);
+            vx.joints[k] = uint16_t(base + std::min<cgltf_size>(j[k], node.skin->joints_count - 1));
             vx.weights[k] = sum > 0 ? vx.weights[k] / sum : (k == 0 ? 1.f : 0.f);
           }
         } else {
@@ -370,6 +378,9 @@ std::unique_ptr<AvatarModel> AvatarModel::load(const std::vector<uint8_t>& glb, 
     cMin = Vec3(std::min(cMin.x, p.x), std::min(cMin.y, p.y), std::min(cMin.z, p.z));
     cMax = Vec3(std::max(cMax.x, p.x), std::max(cMax.y, p.y), std::max(cMax.z, p.z));
   }
+  m->restJoints = jm;
+  m->boundsMin = cMin;
+  m->boundsMax = cMax;
   m->floorY = lo;
   m->topY = hi;
   Vec3 headP = m->humanoid ? P(HB_HEAD) : (cMin + cMax) * 0.5f;
@@ -379,6 +390,28 @@ std::unique_ptr<AvatarModel> AvatarModel::load(const std::vector<uint8_t>& glb, 
   } else {
     m->eyeY = lo + 0.93f * (hi - lo);
     m->headY = m->eyeY;
+  }
+  // Where hats, glasses and backpacks go: probe the mesh near the head and chest axes.
+  m->crownY = hi;
+  if (m->humanoid) {
+    float height = hi - lo, crown = -1e30f, face = 0, back = 0;
+    int chestBone = m->bones[HB_UPPER_CHEST] >= 0 ? HB_UPPER_CHEST : m->bones[HB_CHEST] >= 0 ? HB_CHEST
+                    : m->bones[HB_SPINE] >= 0 ? HB_SPINE : HB_HIPS;
+    Vec3 chestP = P(chestBone);
+    for (const Vertex& v : m->vertices) {
+      Vec3 p(0, 0, 0), src(v.pos[0], v.pos[1], v.pos[2]);
+      for (int k = 0; k < 4; k++)
+        if (v.weights[k] > 0) p += jm[v.joints[k]].point(src) * v.weights[k];
+      Vec3 h = p - headP, c = p - chestP;
+      float hu = dot(h, m->up), hr = std::fabs(dot(h, m->right)), hf = dot(h, m->forward);
+      if (hr < 0.03f * height && std::fabs(hf) < 0.05f * height) crown = std::max(crown, dot(p, m->up));
+      if (hr < 0.03f * height && std::fabs(hu - (m->eyeY - m->headY)) < 0.015f * height) face = std::max(face, hf);
+      if (std::fabs(dot(c, m->right)) < 0.05f * height && std::fabs(dot(c, m->up)) < 0.05f * height)
+        back = std::max(back, -dot(c, m->forward));
+    }
+    if (crown > m->headY) m->crownY = crown;
+    m->faceZ = std::min(face, 0.2f * height);
+    m->backZ = std::min(back, 0.2f * height);
   }
   m->groundCenter = headP - m->up * (dot(headP, m->up) - lo);
   // Head region: joints from just below the head bone up, close to the head's axis. Hiding
@@ -408,6 +441,8 @@ AvatarPose::AvatarPose(const AvatarModel* m) : m_(m) {
   s_.resize(n);
   global_.resize(n);
   joints_.resize(m->palette.size());
+  fullJoints_.resize(m->palette.size());
+  for (Mat4& a : attach_) a = Mat4::identity();
 }
 
 void AvatarPose::computeGlobals() {
@@ -520,6 +555,10 @@ void AvatarPose::update(const BodyInput& in, float dt) {
   if (!m.humanoid) {
     for (size_t i = 0; i < joints_.size(); i++) joints_[i] = global_[size_t(m.palette[i].node)] * m.palette[i].inverseBind;
     headTop_ = rootPos + Vec3(0, (m.topY - m.floorY) * scale, 0);
+    // No skeleton: place items around the eyes as on the simple avatar, hats on top of the model.
+    const float fit = in.worldScale * in.eyeHeight / 1.6f;
+    for (int s = 0; s < SLOT_COUNT; s++) attach_[s] = simpleAttach(in, s);
+    attach_[SLOT_HEAD] = Mat4::trs(headTop_, B, fit);
     init_ = true;
     return;
   }
@@ -556,11 +595,6 @@ void AvatarPose::update(const BodyInput& in, float dt) {
   setGlobalRot(hb[HB_HEAD], rel * rest[HB_HEAD]);
   // Name tags float a little above the top of the head.
   headTop_ = pos(hb[HB_HEAD]) + Vec3(0, (m.topY - m.headY) * scale + 0.1f, 0);
-  if (hideHead_) {
-    s_[size_t(hb[HB_HEAD])] = Vec3(1e-3f, 1e-3f, 1e-3f);
-    computeGlobals();
-  }
-
   // Arms: two-bone IK to the controllers, hands take the controller orientation.
   for (int side = 0; side < 2; side++) {
     int up = hb[side ? HB_R_UPPER_ARM : HB_L_UPPER_ARM], lo = hb[side ? HB_R_LOWER_ARM : HB_L_LOWER_ARM];
@@ -641,10 +675,30 @@ void AvatarPose::update(const BodyInput& in, float dt) {
   }
 
   applyConstraints();
-  for (size_t i = 0; i < joints_.size(); i++) joints_[i] = global_[size_t(m.palette[i].node)] * m.palette[i].inverseBind;
+  auto computeJoints = [&](std::vector<Mat4>& out) {
+    for (size_t i = 0; i < out.size(); i++) out[i] = global_[size_t(m.palette[i].node)] * m.palette[i].inverseBind;
+  };
+  computeJoints(joints_);
+
+  // Accessory slots, before the head is hidden.
+  const float fit = in.worldScale * in.eyeHeight / 1.6f;
+  Vec3 headP = pos(hb[HB_HEAD]);
+  attach_[SLOT_HEAD] = Mat4::trs(headP + in.headRot.rotate({0, (m.crownY - m.headY) * scale, 0}), in.headRot, fit);
+  attach_[SLOT_FACE] = Mat4::trs(headP + in.headRot.rotate({0, (m.eyeY - m.headY) * scale, -m.faceZ * scale}), in.headRot, fit);
+  int chest = hb[HB_UPPER_CHEST] >= 0 ? HB_UPPER_CHEST : hb[HB_CHEST] >= 0 ? HB_CHEST : hb[HB_SPINE] >= 0 ? HB_SPINE : HB_HIPS;
+  Quat chestRot = (rot(hb[chest]) * rest[chest].conj() * B).normalized();
+  attach_[SLOT_NECK] = Mat4::trs(pos(neck), chestRot, fit);
+  attach_[SLOT_BACK] = Mat4::trs(pos(hb[chest]) + chestRot.rotate({0, 0, m.backZ * scale}), chestRot, fit);
+  attach_[SLOT_LEFT_HAND] = in.leftValid ? Mat4::trs(in.leftPos, in.leftRot, fit) : Mat4::trs(pos(hb[HB_L_HAND]), B, fit);
+  attach_[SLOT_RIGHT_HAND] = in.rightValid ? Mat4::trs(in.rightPos, in.rightRot, fit) : Mat4::trs(pos(hb[HB_R_HAND]), B, fit);
+
   if (hideHead_) {
+    fullJoints_ = joints_;  // mirrors still show the head
+    s_[size_t(hb[HB_HEAD])] = Vec3(1e-3f, 1e-3f, 1e-3f);
+    computeGlobals();
+    computeJoints(joints_);
     // Collapse the whole head region to a point so nothing sits in front of your eyes.
-    Mat4 gone = Mat4::trs(pos(hb[HB_HEAD]), Quat(), 0);
+    Mat4 gone = Mat4::trs(headP, Quat(), 0);
     for (size_t i = 0; i < joints_.size(); i++)
       if (m.headJoint[i]) joints_[i] = gone;
   }

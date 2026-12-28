@@ -43,7 +43,7 @@ class ByteSource {
 };
 
 std::unique_ptr<ByteSource> openFile(const std::string& path);
-std::unique_ptr<ByteSource> openHttp(const std::string& url);
+std::unique_ptr<ByteSource> openHttp(const std::string& url, const std::atomic<bool>* cancel = nullptr);
 std::unique_ptr<ByteSource> openGzip(std::unique_ptr<ByteSource> inner);
 
 struct LoadProgress {

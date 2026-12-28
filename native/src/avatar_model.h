@@ -17,6 +17,9 @@ enum HumanBone {
   HB_COUNT
 };
 
+// Where accessories go on a body (accessories.h).
+enum WearSlot { SLOT_HEAD, SLOT_FACE, SLOT_NECK, SLOT_BACK, SLOT_LEFT_HAND, SLOT_RIGHT_HAND, SLOT_COUNT };
+
 // A .glb / .vrm model: CPU-side mesh, materials, textures and skeleton. The renderer uploads
 // it once; AvatarPose then animates it every frame.
 struct AvatarModel {
@@ -77,6 +80,10 @@ struct AvatarModel {
   Vec3 up, forward, right;  // body axes
   float floorY = 0, topY = 0, eyeY = 0, headY = 0;  // along `up`
   Vec3 groundCenter;  // point on the floor below the head, model space
+  float crownY = 0;             // top of the skull along `up` (topY includes ears and tall hair)
+  float faceZ = 0, backZ = 0;   // face in front of the head joint, back behind the chest joint
+  std::vector<Mat4> restJoints; // joint matrices of the rest pose (accessories are drawn with these)
+  Vec3 boundsMin, boundsMax;    // rest pose, model space
 
   // Throws std::runtime_error.
   static std::unique_ptr<AvatarModel> load(const std::vector<uint8_t>& glb, const std::string& name);
@@ -101,7 +108,11 @@ class AvatarPose {
   void update(const BodyInput& in, float dt);
   // Joint matrices for the renderer (palette order).
   const std::vector<Mat4>& joints() const { return joints_; }
+  // With the head, for mirrors (same as joints() unless the head is hidden).
+  const std::vector<Mat4>& fullJoints() const { return hideHead_ && m_->humanoid ? fullJoints_ : joints_; }
   void setHideHead(bool h) { hideHead_ = h; }
+  // Accessory slot frame: +X right, +Y up, -Z forward (hands: the grip pose), scaled to the avatar.
+  const Mat4& attach(int slot) const { return attach_[slot]; }
   Vec3 headTop() const { return headTop_; }
 
  private:
@@ -119,7 +130,8 @@ class AvatarPose {
   std::vector<Quat> r_;
   std::vector<Vec3> s_;
   std::vector<Mat4> global_;
-  std::vector<Mat4> joints_;
+  std::vector<Mat4> joints_, fullJoints_;
+  Mat4 attach_[SLOT_COUNT];
   Mat4 root_ = Mat4::identity();
   float bodyYaw_ = 0;
   bool init_ = false;

@@ -53,6 +53,7 @@ struct AvatarPush {
   float viewProj[16];
   float color[4];
   float misc[4];  // x: joint base, y: textured, z: linear output, w: alpha cutoff
+  float plane[4];  // mirrors: clip plane, world space
 };
 
 void barrier(VkCommandBuffer cmd, VkImage img, VkImageLayout from, VkImageLayout to, VkAccessFlags srcA,
@@ -201,7 +202,7 @@ void Renderer::init(VkInstance instance, VkPhysicalDevice phys, VkDevice device,
   maxSplats_ = uint32_t(std::min<uint64_t>(props.limits.maxStorageBufferRange / sizeof(GpuSplat), 50'000'000));
   LOGI("GPU %s, max storage buffer %u MB -> %u splats", props.deviceName,
        props.limits.maxStorageBufferRange >> 20, maxSplats_);
-  for (VkFormat f : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D16_UNORM}) {
+  for (VkFormat f : {VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT}) {
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(phys_, f, &fp);
     if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
@@ -369,6 +370,7 @@ void Renderer::buildPipelines(Target& t) {
   atts[1] = atts[0];
   atts[1].format = depthFormat_;
   atts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
   atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
   atts[2].format = VK_FORMAT_R8G8_UNORM;
   atts[2].samples = VK_SAMPLE_COUNT_1_BIT;
@@ -489,6 +491,26 @@ void Renderer::buildPipelines(Target& t) {
   dss.depthWriteEnable = VK_TRUE;
   gp.layout = avatarLayout_;
   check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &gp, nullptr, &t.avatarPipe), "avatar pipeline");
+
+  // Mirrors. The glass marks its visible pixels in the stencil; reflections draw only there.
+  VkStencilOpState mark{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xff, 0xff, 1};
+  VkStencilOpState inside{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xff, 0, 1};
+  dss.stencilTestEnable = VK_TRUE;
+  dss.front = dss.back = inside;
+  check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &gp, nullptr, &t.avatarMirrorPipe), "avatar mirror pipeline");
+  vin = VkPipelineVertexInputStateCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  st[0].module = primVs_;
+  st[1].module = primFs_;
+  gp.layout = primLayout_;
+  check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &gp, nullptr, &t.cubeMirrorPipe), "cube mirror pipeline");
+  dss.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+  blend.colorWriteMask = 0;
+  check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &gp, nullptr, &t.glassDepthPipe), "mirror depth pipeline");
+  dss.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
+  dss.depthWriteEnable = VK_FALSE;
+  dss.front = dss.back = mark;
+  blend.colorWriteMask = 0xf;
+  check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &gp, nullptr, &t.glassPipe), "mirror glass pipeline");
 }
 
 void Renderer::setTargets(int eye, const std::vector<VkImage>& images, VkFormat viewFormat, uint32_t w, uint32_t h,
@@ -513,7 +535,7 @@ void Renderer::setTargets(int eye, const std::vector<VkImage>& images, VkFormat 
     t.views.push_back(views[0]);
     // With foveation every attachment must be subsampled like the swapchain image.
     t.depth.push_back(makeImage(w, h, depthFormat_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
-                                VK_IMAGE_ASPECT_DEPTH_BIT, t.fdm ? VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT : 0, true));
+                                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, t.fdm ? VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT : 0, true));
     views[1] = t.depth.back().view;
     if (t.fdm) {
       vci.image = fdm[i];
@@ -542,7 +564,8 @@ void Renderer::clearTarget(int eye) {
   for (auto v : t.views) vkDestroyImageView(dev_, v, nullptr);
   for (auto v : t.fdmViews) vkDestroyImageView(dev_, v, nullptr);
   for (auto& d : t.depth) freeImage(d);
-  for (VkPipeline p : {t.splatPipe, t.cubePipe, t.quadPipe, t.avatarPipe}) vkDestroyPipeline(dev_, p, nullptr);
+  for (VkPipeline p : {t.splatPipe, t.cubePipe, t.quadPipe, t.avatarPipe, t.glassPipe, t.glassDepthPipe, t.cubeMirrorPipe,
+                       t.avatarMirrorPipe}) vkDestroyPipeline(dev_, p, nullptr);
   vkDestroyRenderPass(dev_, t.pass, nullptr);
   t = Target{};
 }
@@ -691,7 +714,7 @@ void Renderer::setAvatarDraws(const std::vector<AvatarDraw>& draws) {
     uint32_t n = uint32_t(d.joints->size());
     if (used + n > MAX_JOINTS) break;
     for (uint32_t i = 0; i < n; i++) memcpy(dst + (used + i) * 16, (*d.joints)[i].m, 64);
-    Frame::Draw fd{d.handle, used, {}};
+    Frame::Draw fd{d.handle, used, {}, d.visible};
     memcpy(fd.tint, d.tint, 16);
     f.avatars.push_back(fd);
     used += n;
@@ -728,7 +751,8 @@ void Renderer::project(const EyeView eyes[2], const Mat4& sceneModel, float spla
                        nullptr, 0, nullptr);
 }
 
-void Renderer::drawEye(int eye, uint32_t imageIndex, const EyeView& v, const std::vector<Prim>& prims) {
+void Renderer::drawEye(int eye, uint32_t imageIndex, const EyeView& v, const std::vector<Prim>& prims,
+                       const MirrorDraw* mirror) {
   Frame& f = frames_[cur_];
   Target& t = targets_[eye];
   float rw = float(v.rect.extent.width), rh = float(v.rect.extent.height);
@@ -747,11 +771,18 @@ void Renderer::drawEye(int eye, uint32_t imageIndex, const EyeView& v, const std
   vkCmdSetViewport(cmd, 0, 1, &vp);
   vkCmdSetScissor(cmd, 0, 1, &v.rect);
 
-  Mat4 vpm = v.proj * v.view;
-  if (!f.avatars.empty()) {
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t.avatarPipe);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, avatarLayout_, 0, 1, &f.set, 0, nullptr);
+  const Mat4 vpm = v.proj * v.view;
+  const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+  // `plane`: mirrors only; clips what's behind the glass.
+  auto drawAvatars = [&](VkPipeline pipe, const Mat4& viewProj, uint8_t who, const float* plane) {
+    bool bound = false;
     for (const Frame::Draw& d : f.avatars) {
+      if (!(d.visible & who)) continue;
+      if (!bound) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, avatarLayout_, 0, 1, &f.set, 0, nullptr);
+        bound = true;
+      }
       const GpuAvatar& a = avatars_[d.handle];
       VkDeviceSize off = 0;
       vkCmdBindVertexBuffers(cmd, 0, 1, &a.vb.buf, &off);
@@ -760,37 +791,68 @@ void Renderer::drawEye(int eye, uint32_t imageIndex, const EyeView& v, const std
         const AvatarModel::Material& mat = a.materials[size_t(p.material)];
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, avatarLayout_, 1, 1, &a.materialSets[size_t(p.material)], 0, nullptr);
         AvatarPush ap{};
-        memcpy(ap.viewProj, vpm.m, 64);
+        memcpy(ap.viewProj, viewProj.m, 64);
         for (int k = 0; k < 4; k++) ap.color[k] = mat.color[k] * d.tint[k];
         ap.misc[0] = float(d.base);
         ap.misc[1] = mat.image >= 0 ? 1.f : 0.f;
         ap.misc[2] = t.linear ? 1.f : 0.f;
         ap.misc[3] = mat.alphaCutoff;
-        vkCmdPushConstants(cmd, avatarLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof ap, &ap);
+        if (plane) memcpy(ap.plane, plane, 16);
+        vkCmdPushConstants(cmd, avatarLayout_, both, 0, sizeof ap, &ap);
         vkCmdDrawIndexed(cmd, p.indexCount, 1, p.firstIndex, 0, 0);
       }
     }
-  }
-
+  };
+  // kind: 0 cube, 1 textured quad, 2 / 3 mirror glass (see prim.vert)
+  auto drawPrim = [&](VkPipeline pipe, const Mat4& viewProj, const Prim& p, float kind) {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, primLayout_, 0, 1, &f.set, 0, nullptr);
+    PrimPush pp{};
+    Mat4 mvp = viewProj * p.model;
+    memcpy(pp.mvp, mvp.m, 64);
+    memcpy(pp.color, p.color, 16);
+    pp.misc[0] = kind;
+    pp.misc[1] = t.linear ? 1.f : 0.f;
+    pp.misc[2] = float(p.texture);
+    memcpy(pp.uv, p.uv, 16);
+    vkCmdPushConstants(cmd, primLayout_, both, 0, sizeof pp, &pp);
+    vkCmdDraw(cmd, kind > 0 ? 6 : 36, 1, 0, 0);
+  };
   // Cubes are depth-tested with the avatars; quads (menu, name tags) go on top of everything.
   auto drawPrims = [&](bool quads) {
-    for (const Prim& p : prims) {
-      if (p.quad != quads) continue;
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.quad ? t.quadPipe : t.cubePipe);
-      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, primLayout_, 0, 1, &f.set, 0, nullptr);
-      PrimPush pp{};
-      Mat4 mvp = vpm * p.model;
-      memcpy(pp.mvp, mvp.m, 64);
-      memcpy(pp.color, p.color, 16);
-      pp.misc[0] = p.quad ? 1.f : 0.f;
-      pp.misc[1] = t.linear ? 1.f : 0.f;
-      pp.misc[2] = float(p.texture);
-      memcpy(pp.uv, p.uv, 16);
-      vkCmdPushConstants(cmd, primLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pp, &pp);
-      vkCmdDraw(cmd, p.quad ? 6 : 36, 1, 0, 0);
-    }
+    for (const Prim& p : prims)
+      if (p.quad == quads && (p.visible & SEE_DIRECT)) drawPrim(quads ? t.quadPipe : t.cubePipe, vpm, p, quads ? 1.f : 0.f);
   };
+
+  drawAvatars(t.avatarPipe, vpm, SEE_DIRECT, nullptr);
   drawPrims(false);
+
+  if (mirror) {
+    // Glass -> push its depth to infinity -> reflected contents -> put its depth back, so the
+    // splats that follow cover it from the front and are hidden behind it.
+    const Vec3 n = mirror->normal;
+    const float d = dot(n, mirror->center);
+    Prim glass;
+    glass.model = mirror->model;
+    const float tint[4] = {0.30f, 0.35f, 0.42f, 1};
+    memcpy(glass.color, tint, sizeof tint);
+    drawPrim(t.glassPipe, vpm, glass, 2);
+    if (dot(n, v.view.inverseTRS().translation()) > d) {  // from behind it's just a panel
+      Mat4 reflect = Mat4::identity();
+      const float nv[3] = {n.x, n.y, n.z};
+      for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) reflect.at(r, c) -= 2 * nv[r] * nv[c];
+        reflect.at(r, 3) = 2 * d * nv[r];
+      }
+      const Mat4 mvpm = vpm * reflect;
+      const float plane[4] = {n.x, n.y, n.z, -d};
+      drawPrim(t.glassDepthPipe, vpm, glass, 3);
+      drawAvatars(t.avatarMirrorPipe, mvpm, SEE_MIRROR, plane);
+      for (const Prim& p : prims)
+        if (!p.quad && (p.visible & SEE_MIRROR) && dot(n, p.model.translation()) > d) drawPrim(t.cubeMirrorPipe, mvpm, p, 0);
+    }
+    drawPrim(t.glassDepthPipe, vpm, glass, 2);
+  }
   if (drawn_) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t.splatPipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, splatLayout_, 0, 1, &f.set, 0, nullptr);

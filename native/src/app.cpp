@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "log.h"
+#include "net.h"
 
 namespace {
 
@@ -25,7 +26,7 @@ constexpr float SNAP_TURN = 3.14159265f / 6;
 
 enum SettingRow {
   ROW_MOVE = -1, ROW_GAIN = -2, ROW_BUDGET = -3, ROW_RES = -4, ROW_FLIP = -5, ROW_SIZE = -6,
-  ROW_RESET = -7, ROW_RESCAN = -8, ROW_STORAGE = -9, ROW_QUIT = -10, ROW_FOV = -11, ROW_HZ = -12, ROW_AUTO = -13, ROW_FLOOR_PICK = -14, ROW_FLOOR = -15, ROW_BALL = -16, ROW_NONE = -100,
+  ROW_RESET = -7, ROW_RESCAN = -8, ROW_STORAGE = -9, ROW_QUIT = -10, ROW_FOV = -11, ROW_HZ = -12, ROW_AUTO = -13, ROW_FLOOR_PICK = -14, ROW_FLOOR = -15, ROW_BALL = -16, ROW_MIRROR = -17, ROW_NONE = -100,
 };
 
 const uint32_t kBudgets[] = {300'000, 500'000, 750'000, 1'000'000, 1'500'000, 2'000'000, 3'000'000};
@@ -141,6 +142,16 @@ void Settings::set(const std::string& k, const std::string& v) {
   else if (k == "name") name = v.substr(0, 40);
   else if (k == "color") color = std::clamp(atoi(v.c_str()), 0, 7);
   else if (k == "avatar") avatar = v;
+  else if (k == "wear") {
+    // slot,scale,up,fwd,turn,location
+    size_t p = 0;
+    for (int i = 0; i < 5 && p != std::string::npos; i++) p = v.find(',', p + (i ? 1 : 0));
+    WearItem w;
+    if (p != std::string::npos && parseWearFit(v.substr(0, p), w) && wear.size() < MAX_WORN) {
+      w.location = v.substr(p + 1);
+      if (!w.location.empty()) wear.push_back(w);
+    }
+  }
   else if (k == "showBody") showBody = v == "1";
   else if (k == "voice") voice = v == "1";
   else if (k.rfind("floor:", 0) == 0) floorAdjust[k.substr(6)] = std::clamp(float(atof(v.c_str())), -5.f, 5.f);
@@ -158,6 +169,7 @@ void Settings::save(const std::string& path) const {
     << "\nserver=" << server << "\nfoveation=" << foveation << "\nrefresh=" << refresh
     << "\nautoQuality=" << (autoQuality ? 1 : 0) << "\nname=" << name << "\ncolor=" << color
     << "\navatar=" << avatar << "\nshowBody=" << (showBody ? 1 : 0) << "\nvoice=" << (voice ? 1 : 0) << "\neyeHeight=" << eyeHeight << "\n";
+  for (const WearItem& w : wear) f << "wear=" << wearFit(w) << "," << w.location << "\n";
   for (auto& [name, adj] : floorAdjust)
     if (name.find('=') == std::string::npos && name.find('\n') == std::string::npos) f << "floor:" << name << "=" << adj << "\n";
 }
@@ -735,8 +747,11 @@ void App::frame() {
     std::vector<Prim> prims;
     std::vector<AvatarDraw> avatarDraws;
     bool hideControllers = false;
+    wearJoints_.clear();
     togetherDrawables(prims, avatarDraws, hideControllers);
     ballDrawables(avatarDraws);
+    MirrorDraw mirror;
+    bool haveMirror = mirrorDrawable(mirror, prims);
     const float handColor[2][4] = {{0.42f, 0.66f, 1.f, 1.f}, {1.f, 0.54f, 0.4f, 1.f}};
     for (int i = 0; i < 2; i++) {
       const Hand& h = hands_[i];
@@ -748,6 +763,7 @@ void App::frame() {
       s.at(0, 0) = 0.035f; s.at(1, 1) = 0.035f; s.at(2, 2) = 0.11f;
       p.model = p.model * s;
       memcpy(p.color, handColor[i], sizeof p.color);
+      p.visible = SEE_DIRECT;
       prims.push_back(p);
     }
     if (floorPick_ && !menuOpen_) {
@@ -758,6 +774,7 @@ void App::frame() {
         s.at(0, 0) = 0.004f; s.at(1, 1) = 0.004f; s.at(2, 2) = 6.f;
         l.model = Mat4::trs(h.aimPos, h.aimRot, 1) * Mat4::trs({0, 0, -3.f}, Quat(), 1) * s;
         float c[4] = {0.5f, 1.f, 0.55f, 1.f};
+        l.visible = SEE_DIRECT;
         memcpy(l.color, c, sizeof c);
         prims.push_back(l);
       }
@@ -785,6 +802,7 @@ void App::frame() {
         s.at(0, 0) = 0.003f; s.at(1, 1) = 0.003f; s.at(2, 2) = len;
         l.model = Mat4::trs(h.aimPos, h.aimRot, 1) * Mat4::trs({0, 0, -len / 2}, Quat(), 1) * s;
         float c[4] = {0.42f, 0.66f, 1.f, 0.8f};
+        l.visible = SEE_DIRECT;
         memcpy(l.color, c, sizeof c);
         prims.push_back(l);
       }
@@ -811,7 +829,7 @@ void App::frame() {
     renderer_.project(ev, model, settings_.splatScale, settings_.autoQuality ? radiusCap_ : settings_.maxRadius);
     for (int eye = 0; eye < 2; eye++) {
       const XrView& v = views[eye];
-      renderer_.drawEye(eye, idx[eye], ev[eye], prims);
+      renderer_.drawEye(eye, idx[eye], ev[eye], prims, haveMirror ? &mirror : nullptr);
       pv[eye].pose = v.pose;
       pv[eye].fov = v.fov;
       pv[eye].subImage.swapchain = swapchains_[eye];
@@ -908,6 +926,11 @@ void App::update(float dt, XrTime) {
   checkLoad();
   updateTogether(dt);
   updateBall(dt);
+  if (hooks_.spawnMirror && headValid_ && !loading_) {
+    hooks_.spawnMirror = false;
+    spawnMirror();
+  }
+  updateMirror();
   // Auto quality: the cost is dominated by splats that cover a lot of the screen, so while
   // frames are being missed, cap their on-screen radius; give it back when there's headroom.
   qualityTimer_ += dt;
@@ -1091,8 +1114,9 @@ void App::updateLocomotion(float dt) {
   };
 
   // Grips: one drags the scene, two scale (fly) and turn it.
-  // A grip holding the basketball doesn't drag the scene.
-  bool gl = L.squeeze > 0.5f && L.gripValid && !L.holdingBall, gr = R.squeeze > 0.5f && R.gripValid && !R.holdingBall;
+  // A grip holding the basketball or the mirror doesn't drag the scene.
+  auto drags = [](const Hand& h) { return h.squeeze > 0.5f && h.gripValid && !h.holdingBall && !h.holdingMirror; };
+  bool gl = drags(L), gr = drags(R);
   if (gl && gr) {
     if (L.grabbing && R.grabbing) {
       Vec3 m0 = (L.grabPrev + R.grabPrev) * 0.5f, m1 = (L.gripPos + R.gripPos) * 0.5f;
@@ -1116,7 +1140,7 @@ void App::updateLocomotion(float dt) {
     }
   }
   for (Hand* h : {&L, &R}) {
-    h->grabbing = h->squeeze > 0.5f && h->gripValid && !h->holdingBall;
+    h->grabbing = drags(*h);
     h->grabPrev = h->gripPos;
   }
   if (gl || gr) return;
@@ -1161,7 +1185,7 @@ void App::startLoad(const LibraryEntry& e) {
   size_t cap = renderer_.maxSplats();
   loader_ = std::thread([this, e, cap] {
     try {
-      auto src = e.remote ? openHttp(e.location) : openFile(e.location);
+      auto src = e.remote ? openHttp(e.location, &progress_.cancel) : openFile(e.location);
       auto s = loadScene(e.name, std::move(src), progress_);
       trimScene(*s, cap);
       std::lock_guard<std::mutex> l(loadMu_);
@@ -1191,6 +1215,8 @@ void App::checkLoad() {
   if (!s) {
     message_ = "Couldn't open " + loadingName_ + ": " + err;
     LOGE("%s", message_.c_str());
+    if (loadingEntry_.remote) checkServer(false);  // still there?
+    openMenu();  // rather than an empty view with no explanation
   } else {
     LOGI("Loaded %s: %zu splats in %.1f s", s->name.c_str(), s->splats.size(), lastLoadSeconds_);
     scene_ = std::shared_ptr<const SplatScene>(std::move(s));
@@ -1208,6 +1234,7 @@ void App::checkLoad() {
       hooks_.spawnBall = false;
       spawnBall();
     }
+    if (mirrorActive_) spawnMirror();
     if (hasRoomFloor_ && roomFloorScene_ == scene_->name) applyRoomFloor();
     if (!sceneFromRoom_) announceScene();
   }
@@ -1215,7 +1242,12 @@ void App::checkLoad() {
   panelTimer_ = 0;
 }
 
-void App::refreshLibrary() {
+void App::refreshLibrary(std::function<void()> then) {
+  // Keep showing the server's files until the new list arrives.
+  std::vector<LibraryEntry> remote;
+  if (online())
+    for (const LibraryEntry& e : library_)
+      if (e.remote) remote.push_back(e);
   library_.clear();
   for (const std::string& dir : hooks_.splatDirs) {
     DIR* d = opendir(dir.c_str());
@@ -1233,14 +1265,20 @@ void App::refreshLibrary() {
     closedir(d);
   }
   std::sort(library_.begin(), library_.end(), [](const LibraryEntry& a, const LibraryEntry& b) { return a.name < b.name; });
-  if (!settings_.server.empty()) {
-    try {
-      for (auto& [name, size] : parseIndex(httpGetText(settings_.server + "/splats/index.json")))
-        library_.push_back({name, settings_.server + "/splats/" + name, size, true});
-    } catch (const std::exception& e) {
-      message_ = "Server " + settings_.server + ": " + e.what();
-    }
-  }
+  library_.insert(library_.end(), remote.begin(), remote.end());
+  if (!online()) return;
+  std::string server = settings_.server;
+  background([this, server, then]() -> std::function<void()> {
+    auto files = parseIndex(httpGetText(server + "/splats/index.json"));
+    return [this, server, files, then] {
+      if (!online() || settings_.server != server) return;
+      library_.erase(std::remove_if(library_.begin(), library_.end(), [](const LibraryEntry& e) { return e.remote; }), library_.end());
+      for (auto& [name, size] : files) library_.push_back({name, server + "/splats/" + name, size, true});
+      buildRows();
+      panelTimer_ = 0;
+      if (then) then();
+    };
+  });
 }
 
 // ------------------------------------------------------------------ menu
@@ -1271,6 +1309,8 @@ void App::buildRows() {
   for (size_t i = 0; i < library_.size(); i++)
     add((library_[i].remote ? "[PC] " : "") + library_[i].name, library_[i].size ? fmtBytes(library_[i].size) : "", int(i));
   addTogetherRows([&](const std::string& l, const std::string& v, int a, bool h) { add(l, v, a, h); });
+  add("Mirror (grip to move it)", mirrorActive_ ? "Remove" : "Place", ROW_MIRROR);
+  addAccessoryRows([&](const std::string& l, const std::string& v, int a, bool h) { add(l, v, a, h); });
   add("Settings", "", ROW_NONE, true);
   add("Movement", settings_.walk ? "Walk (room scale)" : "Fly", ROW_MOVE);
   if (settings_.walk) add("Walk speed", std::to_string(settings_.walkGain) + "x", ROW_GAIN);
@@ -1350,7 +1390,7 @@ void App::activateRow(int row) {
     startLoad(library_[size_t(a)]);
     return;
   }
-  if (activateTogetherRow(a, dir)) return;
+  if (activateAccessoryRow(a, dir, false) || activateTogetherRow(a, dir)) return;
   switch (a) {
     case ROW_MOVE: settings_.walk = !settings_.walk; placeScene(); break;
     case ROW_GAIN: settings_.walkGain = cycle(kGains, settings_.walkGain, dir); break;
@@ -1373,6 +1413,14 @@ void App::activateRow(int row) {
         menuOpen_ = false;
       }
       break;
+    case ROW_MIRROR:
+      if (mirrorActive_) {
+        mirrorActive_ = false;
+      } else {
+        spawnMirror();
+        menuOpen_ = false;
+      }
+      break;
     case ROW_SIZE: settings_.splatScale = cycle(kSizes, settings_.splatScale, dir); break;
     case ROW_RESET: resetView(); menuOpen_ = false; break;
     case ROW_FLOOR_PICK:
@@ -1381,7 +1429,7 @@ void App::activateRow(int row) {
       message_ = "Point at the scan's floor and pull the trigger (B cancels).";
       break;
     case ROW_FLOOR: nudgeFloor(0.01f); break;
-    case ROW_RESCAN: message_.clear(); refreshLibrary(); refreshAvatarFiles(); refreshRooms(); break;
+    case ROW_RESCAN: message_.clear(); refreshLibrary(); refreshModelFiles(); refreshRooms(); break;
     case ROW_STORAGE: if (hooks_.ensureStorage && hooks_.ensureStorage()) refreshLibrary(); break;
     case ROW_QUIT: quit_ = true; xrRequestExitSession(session_); break;
     default: break;
@@ -1435,6 +1483,9 @@ void App::updateMenu(float dt) {
     if (a == ROW_FLOOR) {
       nudgeFloor(sx > 0 ? 0.01f : -0.01f);
       buildRows();
+      changed = true;
+    } else if (a <= ROW_A0) {
+      activateAccessoryRow(a, sx > 0 ? 1 : -1, true);
       changed = true;
     } else if (a == ROW_T_COLOR || a == ROW_T_AVATAR) {
       activateTogetherRow(a, sx > 0 ? 1 : -1);

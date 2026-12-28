@@ -8,10 +8,13 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 set(COMMON_SOURCES
+  src/accessories.cpp
   src/app.cpp
   src/app_ball.cpp
+  src/app_mirror.cpp
   src/avatar_model.cpp
   src/ball.cpp
+  src/net.cpp
   src/panel.cpp
   src/renderer.cpp
   src/room.cpp

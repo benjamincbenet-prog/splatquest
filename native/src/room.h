@@ -16,6 +16,7 @@ class RoomClient {
   struct Event {
     Kind kind;
     uint32_t id = 0;
+    // ERROR_EV: id 1 = the connection failed (worth retrying), 0 = the server refused.
     std::string text;           // profile / scene key=value text, or the error message
     std::vector<uint8_t> pose;  // POSE, VOICE, BALL
     // WELCOME: our id in `id`, everyone already there, and the room's current scene.
@@ -42,7 +43,7 @@ class RoomClient {
   void queue(uint8_t kind, const std::string& payload);
 
   std::string server_, room_, hello_;
-  std::atomic<bool> running_{false};
+  std::atomic<bool> running_{false}, stop_{false};
   std::atomic<int> fd_{-1};
   std::thread reader_, writer_;
   std::mutex mu_;

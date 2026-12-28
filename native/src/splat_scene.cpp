@@ -1,7 +1,7 @@
 #include "splat_scene.h"
 
-#include <netdb.h>
-#include <sys/socket.h>
+#include "net.h"
+
 #include <unistd.h>
 #include <zlib.h>
 
@@ -120,28 +120,31 @@ Url parseUrl(const std::string& url) {
 
 class HttpSource : public ByteSource {
  public:
-  explicit HttpSource(const std::string& url) {
+  HttpSource(const std::string& url, const std::atomic<bool>* cancel) : cancel_(cancel) {
     Url u = parseUrl(url);
-    addrinfo hints{}, *res = nullptr;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(u.host.c_str(), u.port.c_str(), &hints, &res) != 0 || !res)
-      throw std::runtime_error("Can't resolve " + u.host);
-    for (addrinfo* a = res; a; a = a->ai_next) {
-      fd_ = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-      if (fd_ < 0) continue;
-      if (connect(fd_, a->ai_addr, a->ai_addrlen) == 0) break;
+    fd_ = connectTcp(u.host, u.port, cancel);
+    try {
+      request(u);
+    } catch (...) {
       close(fd_);
-      fd_ = -1;
+      throw;
     }
-    freeaddrinfo(res);
-    if (fd_ < 0) throw std::runtime_error("Can't connect to " + u.host + ":" + u.port);
+  }
+  ~HttpSource() override {
+    if (fd_ >= 0) close(fd_);
+  }
+  size_t read(void* dst, size_t n) override { return netRecv(fd_, dst, n, cancel_); }
+  uint64_t size() const override { return size_; }
+
+ private:
+  void request(const Url& u) {
     // HTTP/1.0 so the body is never chunked.
     std::string req = "GET " + u.path + " HTTP/1.0\r\nHost: " + u.host + "\r\nUser-Agent: SplatQuest\r\n\r\n";
-    if (send(fd_, req.data(), req.size(), 0) != ssize_t(req.size())) throw std::runtime_error("HTTP send failed");
+    netSendAll(fd_, req.data(), req.size());
     std::string head;
     char c;
     while (head.size() < 65536 && head.find("\r\n\r\n") == std::string::npos) {
-      if (recv(fd_, &c, 1, 0) != 1) throw std::runtime_error("HTTP connection closed");
+      if (netRecv(fd_, &c, 1, cancel_) != 1) throw NetError("HTTP connection closed");
       head += c;
     }
     int status = 0;
@@ -152,17 +155,8 @@ class HttpSource : public ByteSource {
     size_t cl = lower.find("content-length:");
     if (cl != std::string::npos) size_ = strtoull(head.c_str() + cl + 15, nullptr, 10);
   }
-  ~HttpSource() override {
-    if (fd_ >= 0) close(fd_);
-  }
-  size_t read(void* dst, size_t n) override {
-    ssize_t r = recv(fd_, dst, n, 0);
-    if (r < 0) throw std::runtime_error("HTTP read failed");
-    return size_t(r);
-  }
-  uint64_t size() const override { return size_; }
 
- private:
+  const std::atomic<bool>* cancel_;
   int fd_ = -1;
   uint64_t size_ = 0;
 };
@@ -503,7 +497,9 @@ void ByteSource::readExact(void* dst, size_t n) {
 }
 
 std::unique_ptr<ByteSource> openFile(const std::string& path) { return std::make_unique<FileSource>(path); }
-std::unique_ptr<ByteSource> openHttp(const std::string& url) { return std::make_unique<HttpSource>(url); }
+std::unique_ptr<ByteSource> openHttp(const std::string& url, const std::atomic<bool>* cancel) {
+  return std::make_unique<HttpSource>(url, cancel);
+}
 std::unique_ptr<ByteSource> openGzip(std::unique_ptr<ByteSource> inner) { return std::make_unique<GzipSource>(std::move(inner)); }
 
 std::unique_ptr<SplatScene> loadScene(const std::string& name, std::unique_ptr<ByteSource> raw, LoadProgress& progress) {
@@ -548,7 +544,7 @@ void computeStats(SplatScene& s) {
 }
 
 std::string httpGetText(const std::string& url) {
-  HttpSource src(url);
+  HttpSource src(url, nullptr);
   std::string out;
   char buf[16384];
   for (size_t r; (r = src.read(buf, sizeof buf)) > 0;) {

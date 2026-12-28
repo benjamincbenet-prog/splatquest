@@ -13,6 +13,7 @@
 #include <stdexcept>
 
 #include "log.h"
+#include "net.h"
 
 namespace {
 
@@ -39,35 +40,9 @@ HostPort split(const std::string& url) {
   return hp;
 }
 
-int connectTo(const HostPort& hp) {
-  addrinfo hints{}, *res = nullptr;
-  hints.ai_socktype = SOCK_STREAM;
-  if (getaddrinfo(hp.host.c_str(), hp.port.c_str(), &hints, &res) != 0 || !res)
-    throw std::runtime_error("Can't resolve " + hp.host);
-  int fd = -1;
-  for (addrinfo* a = res; a; a = a->ai_next) {
-    fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-    if (fd < 0) continue;
-    if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) break;
-    close(fd);
-    fd = -1;
-  }
-  freeaddrinfo(res);
-  if (fd < 0) throw std::runtime_error("Can't connect to " + hp.host + ":" + hp.port);
-  int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-  return fd;
-}
+int connectTo(const HostPort& hp, const std::atomic<bool>* cancel = nullptr) { return connectTcp(hp.host, hp.port, cancel); }
 
-void sendAll(int fd, const void* data, size_t n) {
-  auto* p = static_cast<const uint8_t*>(data);
-  while (n) {
-    ssize_t r = send(fd, p, n, MSG_NOSIGNAL);
-    if (r <= 0) throw std::runtime_error("Connection lost");
-    p += r;
-    n -= size_t(r);
-  }
-}
+void sendAll(int fd, const void* data, size_t n) { netSendAll(fd, data, n); }
 
 bool recvAll(int fd, void* data, size_t n) {
   auto* p = static_cast<uint8_t*>(data);
@@ -81,11 +56,11 @@ bool recvAll(int fd, void* data, size_t n) {
 }
 
 // Reads the HTTP response head; returns the status code and Content-Length (or -1).
-int readHead(int fd, long long* length) {
+int readHead(int fd, long long* length, const std::atomic<bool>* cancel = nullptr) {
   std::string head;
   char c;
   while (head.size() < 65536 && head.find("\r\n\r\n") == std::string::npos) {
-    if (recv(fd, &c, 1, 0) != 1) throw std::runtime_error("HTTP connection closed");
+    if (netRecv(fd, &c, 1, cancel) != 1) throw NetError("HTTP connection closed");
     head += c;
   }
   int status = 0;
@@ -145,10 +120,11 @@ std::vector<uint8_t> httpGetBytes(const std::string& url, size_t maxBytes) {
     int status = readHead(fd, &len);
     if (status != 200) throw std::runtime_error("HTTP " + std::to_string(status));
     uint8_t buf[65536];
-    for (ssize_t r; (r = recv(fd, buf, sizeof buf, 0)) > 0;) {
+    for (size_t r; (r = netRecv(fd, buf, sizeof buf)) > 0;) {
       body.insert(body.end(), buf, buf + r);
       if (body.size() > maxBytes) throw std::runtime_error("Download too large");
     }
+    if (len >= 0 && body.size() < size_t(len)) throw NetError("Download incomplete");
   } catch (...) {
     close(fd);
     throw;
@@ -249,6 +225,7 @@ void RoomClient::join(const std::string& server, const std::string& room, const 
   server_ = server;
   room_ = room;
   hello_ = room + "\n" + profile;
+  stop_ = false;
   running_ = true;
   out_.clear();
   posePending_ = false;
@@ -257,7 +234,11 @@ void RoomClient::join(const std::string& server, const std::string& room, const 
 
 void RoomClient::leave() {
   if (!running_ && !reader_.joinable()) return;
-  running_ = false;
+  stop_ = true;
+  {
+    std::lock_guard<std::mutex> l(mu_);  // so the writer can't miss the wake-up
+    running_ = false;
+  }
   int fd = fd_.exchange(-1);
   if (fd >= 0) {
     shutdown(fd, SHUT_RDWR);
@@ -353,12 +334,13 @@ void RoomClient::readLoop() {
   int fd = -1;
   try {
     HostPort hp = split(server_);
-    fd = connectTo(hp);
+    fd = connectTo(hp, &stop_);
     fd_ = fd;
+    if (stop_) throw NetError("Cancelled");
     std::string req = "GET /relay HTTP/1.0\r\nHost: " + hp.host + "\r\n\r\n";
     sendAll(fd, req.data(), req.size());
     long long len;
-    if (readHead(fd, &len) != 200) throw std::runtime_error("The server has no room relay (update serve.py)");
+    if (readHead(fd, &len, &stop_) != 200) throw std::runtime_error("The server has no room relay (update serve.py)");
     queue(SEND_HELLO, hello_);
     writer_ = std::thread([this] { writeLoop(); });
     std::vector<uint8_t> buf;
@@ -396,11 +378,16 @@ void RoomClient::readLoop() {
       }
       push(std::move(e));
     }
-    if (running_) push({ERROR_EV, 0, "Disconnected from the room server", {}, {}});
+    if (running_) push({ERROR_EV, 1, "Disconnected from the room server", {}, {}});
+  } catch (const NetError& ex) {
+    if (running_) push({ERROR_EV, 1, ex.what(), {}, {}});
   } catch (const std::exception& ex) {
     if (running_) push({ERROR_EV, 0, ex.what(), {}, {}});
   }
-  running_ = false;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    running_ = false;
+  }
   cv_.notify_all();
   int old = fd_.exchange(-1);
   if (old >= 0) close(old);

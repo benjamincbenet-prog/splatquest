@@ -4,9 +4,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <fstream>
 #include <stdexcept>
 #include <thread>
 
+#include "accessories.h"
 #include "avatar_model.h"
 #include "ball.h"
 #include "log.h"
@@ -157,8 +160,10 @@ int renderTest(const std::string& file, const std::string& out, uint32_t w, uint
       Vec3 fwd = rot.rotate({0, 0, -1});
       BodyInput in;
       Quat facing = rot * Quat::axisAngle({0, 1, 0}, 3.14159265f);  // facing back at the camera
+      if (getenv("SPLATQUEST_MIRROR")) facing = rot * Quat::axisAngle({0, 1, 0}, 0.35f);  // or at the mirror
       float dist = getenv("SPLATQUEST_AVATAR_DIST") ? float(atof(getenv("SPLATQUEST_AVATAR_DIST"))) : 1.6f;
       in.headPos = Vec3(head.x, 1.6f, head.z) + fwd * dist;
+      if (getenv("SPLATQUEST_MIRROR")) in.headPos = in.headPos + rot.rotate({-0.55f, 0, 0});  // beside its reflection
       in.headRot = facing * Quat::axisAngle({1, 0, 0}, -0.15f);
       in.floorY = 0;
       in.eyeHeight = 1.55f;
@@ -169,14 +174,62 @@ int renderTest(const std::string& file, const std::string& out, uint32_t w, uint
       in.leftRot = facing * Quat::axisAngle({1, 0, 0}, 1.2f);
       in.rightPos = in.headPos + right * 0.25f + Vec3(0, -0.45f, 0) + afwd * 0.4f;
       in.rightRot = facing;
+      pose->setHideHead(getenv("SPLATQUEST_MIRROR") != nullptr);
       for (int i = 0; i < 30; i++) pose->update(in, 1.f / 30);
     }
 
+    // SPLATQUEST_WEAR="path-or-builtin|slot,scale,up,fwd,turn;...": what the avatar wears.
+    // SPLATQUEST_MIRROR=dist: a mirror that far ahead; the avatar (head hidden, as for yourself) faces it.
+    std::vector<AvatarDraw> draws;
+    std::deque<std::vector<Mat4>> wearJoints;
+    std::deque<std::unique_ptr<AvatarModel>> wearModels;
+    bool mirrored = getenv("SPLATQUEST_MIRROR") != nullptr;
+    if (pose) {
+      draws.push_back({handle, &pose->joints(), {1, 1, 1, 1}, uint8_t(mirrored ? SEE_DIRECT : SEE_BOTH)});
+      if (mirrored) draws.push_back({handle, &pose->fullJoints(), {1, 1, 1, 1}, SEE_MIRROR});
+      std::string spec = getenv("SPLATQUEST_WEAR") ? getenv("SPLATQUEST_WEAR") : "";
+      for (size_t p = 0; p < spec.size();) {
+        size_t end = std::min(spec.find(';', p), spec.size()), bar = spec.find('|', p);
+        std::string file = spec.substr(p, bar - p);
+        WearItem item;
+        if (!parseWearFit(spec.substr(bar + 1, end - bar - 1), item)) throw std::runtime_error("Bad SPLATQUEST_WEAR");
+        p = end + 1;
+        std::unique_ptr<AvatarModel> m = makeBuiltinAccessory(file);
+        if (!m) {
+          std::ifstream in(file, std::ios::binary);
+          std::vector<uint8_t> b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+          m = AvatarModel::load(b, file);
+        }
+        Mat4 base = wearMatrix(*m, item, pose->attach(item.slot));
+        wearJoints.emplace_back();
+        for (const Mat4& j : m->restJoints) wearJoints.back().push_back(base * j);
+        AvatarDraw d{r.addAvatar(*m), &wearJoints.back()};
+        if (mirrored && item.slot <= SLOT_NECK) d.visible = SEE_MIRROR;
+        draws.push_back(d);
+        wearModels.push_back(std::move(m));
+      }
+    }
+    MirrorDraw mirror;
+    std::vector<Prim> prims;
+    if (mirrored) {
+      mirror.center = Vec3(head.x, 1.03f, head.z) + rot.rotate({0, 0, -float(atof(getenv("SPLATQUEST_MIRROR")))});
+      mirror.normal = rot.rotate({0, 0, 1});
+      mirror.model = Mat4::trs3(mirror.center, rot, Vec3(1.1f, 1.9f, 1));
+      // Green in front of the glass (seen twice), red behind it (only what sticks out past the edge).
+      for (float side : {1.f, -1.f}) {
+        Prim c;
+        c.model = Mat4::trs(mirror.center + rot.rotate(Vec3(side > 0 ? 0.35f : 0.62f, side > 0 ? -0.5f : 0.4f, side * 0.4f)), rot, 0.2f);
+        const float col[4] = {side > 0 ? 0.1f : 0.9f, side > 0 ? 0.9f : 0.1f, 0.1f, 1};
+        std::copy(col, col + 4, c.color);
+        prims.push_back(c);
+      }
+    }
+
     r.beginFrame(sorter);
-    if (pose) r.setAvatarDraws({AvatarDraw{handle, &pose->joints()}});
+    r.setAvatarDraws(draws);
     EyeView both[2] = {ev, ev};
     r.project(both, model, 1.f, getenv("SPLATQUEST_MAXR") ? float(atof(getenv("SPLATQUEST_MAXR"))) : 512.f);
-    r.drawEye(0, 0, ev, {});
+    r.drawEye(0, 0, ev, prims, mirrored ? &mirror : nullptr);
     r.endFrame();
     auto px = r.readback(0, w, h);
     FILE* f = fopen(out.c_str(), "wb");

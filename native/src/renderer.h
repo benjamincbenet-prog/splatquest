@@ -11,6 +11,9 @@
 #include "splat_scene.h"
 #include "vmath.h"
 
+// Who sees a thing: you directly, you in a mirror, or both.
+enum Visible : uint8_t { SEE_DIRECT = 1, SEE_MIRROR = 2, SEE_BOTH = 3 };
+
 // Everything drawn in one eye's view this frame, besides the splats and avatars.
 struct Prim {
   Mat4 model;     // world (tracking) space
@@ -18,6 +21,7 @@ struct Prim {
   bool quad = false;  // textured quad instead of a cube (drawn on top, no depth test)
   int texture = 0;    // quads: 0 = menu panel, 1 = name-tag atlas
   float uv[4] = {0, 0, 1, 1};  // quads: u0 v0 u1 v1
+  uint8_t visible = SEE_BOTH;  // quads never show in mirrors
 };
 
 struct EyeView {
@@ -31,6 +35,14 @@ struct AvatarDraw {
   int handle;
   const std::vector<Mat4>* joints;
   float tint[4] = {1, 1, 1, 1};
+  uint8_t visible = SEE_BOTH;
+};
+
+// A flat mirror. It reflects avatars and objects but not the splats: those would need their own
+// sort and projection pass per eye, which the headsets can't afford.
+struct MirrorDraw {
+  Mat4 model;           // unit quad (xy, facing +z) -> world
+  Vec3 center, normal;  // world
 };
 
 class Renderer {
@@ -69,7 +81,8 @@ class Renderer {
   void beginFrame(Sorter& sorter);
   void setAvatarDraws(const std::vector<AvatarDraw>& draws);
   void project(const EyeView eyes[2], const Mat4& sceneModel, float splatScale, float maxRadiusPx = 512.f);
-  void drawEye(int eye, uint32_t imageIndex, const EyeView& v, const std::vector<Prim>& prims);
+  void drawEye(int eye, uint32_t imageIndex, const EyeView& v, const std::vector<Prim>& prims,
+               const MirrorDraw* mirror = nullptr);
   void endFrame();
 
   uint32_t drawnSplats() const { return drawn_; }
@@ -108,6 +121,9 @@ class Renderer {
     VkRenderPass pass = VK_NULL_HANDLE;
     VkPipeline splatPipe = VK_NULL_HANDLE, cubePipe = VK_NULL_HANDLE, quadPipe = VK_NULL_HANDLE,
                avatarPipe = VK_NULL_HANDLE;
+    // Mirror: glass (marks the stencil), depth (rewrites the glass's depth), and reflected contents.
+    VkPipeline glassPipe = VK_NULL_HANDLE, glassDepthPipe = VK_NULL_HANDLE, cubeMirrorPipe = VK_NULL_HANDLE,
+               avatarMirrorPipe = VK_NULL_HANDLE;
     uint32_t w = 0, h = 0;
     bool linear = false;
   };
@@ -121,7 +137,7 @@ class Renderer {
     VkDescriptorSet set;
     uint64_t sortVersion = 0;
     uint32_t count = 0;
-    struct Draw { int handle; uint32_t base; float tint[4]; };
+    struct Draw { int handle; uint32_t base; float tint[4]; uint8_t visible; };
     std::vector<Draw> avatars;
   };
   struct GpuAvatar {
@@ -159,7 +175,7 @@ class Renderer {
   uint32_t capacity_ = 1;
   VkDescriptorPool descPool_ = VK_NULL_HANDLE;
   VkShaderModule splatVs_, splatFs_, primVs_, primFs_, projectCs_, avatarVs_, avatarFs_;
-  VkFormat depthFormat_ = VK_FORMAT_D16_UNORM;
+  VkFormat depthFormat_ = VK_FORMAT_D24_UNORM_S8_UINT;  // stencil: mirrors
   Target targets_[2];
   Frame frames_[FRAMES];
   int cur_ = 0;
